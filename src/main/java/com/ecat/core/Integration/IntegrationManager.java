@@ -929,8 +929,10 @@ public class IntegrationManager {
                         // 「未在运行」的真值判据——否则状态对账会把残留实例翻回 RUNNING。
                         // 看门狗超时例外：超时的 onStart 可能仍在执行（GuardedExecutor 诚实
                         // 边界：忽略 interrupt 的任务占槽至自然结束），不与在跑生命周期并发
-                        // 拆卸——实例保留；超时件无启动失败账（recordTimeout 分列）且 registry
-                        // 在场，对账与状态翻回双重排除，状态面维持原值（已知限制）。
+                        // 拆卸——实例保留。超时件同样会带一笔 load 级失败账（超时后
+                        // guardedOnStart 抛出，落进本 catch 记账），它不被对账迁移靠的是
+                        // registry 在场这一道判据；状态面维持原值另由状态翻回跳过超时坐标
+                        // 保证（已知限制）。
                         if (!startupTimedOutCoordinates.contains(info.getCoordinate())) {
                             unloadIntegration(info.getCoordinate());
                         }
@@ -2148,9 +2150,9 @@ public class IntegrationManager {
      * （unloadIntegration 对未注册坐标为空操作）；</li>
      * <li>load：装载/生命周期中途失败 → boot catch 回滚半加载实例。</li>
      * </ul>
-     * 看门狗超时件不入本对账：超时单独记账（recordTimeout，无失败级账）且实例保留，
-     * registry 在场天然排除；状态面维持原值（{@link #updateLoadedIntegrationsState} 同口径
-     * 跳过翻态），属已知限制。
+     * 看门狗超时件不入本对账：实例保留（不与仍在执行的 onStart 并发拆卸），它虽然同样带
+     * 一笔 load 级失败账，但「registry 无实例」判据把它排除在外；状态面维持原值另由
+     * {@link #updateLoadedIntegrationsState} 跳过超时坐标保证，属已知限制。
      *
      * <p>失败原因取 tracker 的结构化明细，不解析日志文本；缺明细显式抛（拒绝猜测性迁移）；
      * yml 版本坐标保留，failureReason 采用 {@code type=<stage>; <原始明细>} 形态供 API
