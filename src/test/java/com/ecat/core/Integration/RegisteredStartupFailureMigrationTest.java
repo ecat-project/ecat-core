@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -25,11 +26,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.function.Supplier;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -51,7 +55,7 @@ public class RegisteredStartupFailureMigrationTest {
     private File testDir;
     private String originalUserHome;
     private String originalConfigPath;
-    private java.util.function.Supplier<String> originalVersionSource;
+    private Supplier<String> originalVersionSource;
 
     @Before
     public void setUp() throws Exception {
@@ -159,7 +163,7 @@ public class RegisteredStartupFailureMigrationTest {
         IntegrationRegistry registry = new IntegrationRegistry();
         IntegrationInfo info = integrationInfo();
         GateStubIntegration live = new GateStubIntegration();
-        live.loadOption = new IntegrationLoadOption(mock(java.net.URLClassLoader.class));
+        live.loadOption = new IntegrationLoadOption(mock(URLClassLoader.class));
         live.loadOption.setIntegrationInfo(info);
         registry.register(COORDINATE, live);
 
@@ -182,7 +186,7 @@ public class RegisteredStartupFailureMigrationTest {
         IntegrationRegistry registry = new IntegrationRegistry();
         IntegrationInfo info = integrationInfo();
         GateStubIntegration live = new GateStubIntegration();
-        live.loadOption = new IntegrationLoadOption(mock(java.net.URLClassLoader.class));
+        live.loadOption = new IntegrationLoadOption(mock(URLClassLoader.class));
         live.loadOption.setIntegrationInfo(info);
         registry.register(COORDINATE, live);
 
@@ -242,14 +246,20 @@ public class RegisteredStartupFailureMigrationTest {
                 ((String) node.get("failureReason")).contains("新一轮失败原因"));
     }
 
-    /** 无失败场景：tracker 无失败账 → 对账零写，yml 维持原值（含「保持上次已知值」语义）。 */
+    /**
+     * 无失败场景：tracker 无失败账 → 对账零写盘、yml 维持原值。断言面是写调用计数
+     * （覆盖 public updateIntegrationsConfig 的计数缝），不是仅内容不变——
+     * 「对账无条件写盘」的变异必须在此变红。
+     */
     @Test
     public void noFailureAccountLeavesYmlUntouched() throws Exception {
         writeConfig("RUNNING", null);
-        IntegrationManager manager = new IntegrationManager(mock(EcatCore.class),
-                new IntegrationRegistry(), mock(StateManager.class));
+        WriteCountingManager manager = new WriteCountingManager(new IntegrationRegistry());
 
+        manager.migrateFailedPendingAddedIntegrations(new StartupLoadTracker());
+        assertEquals("无失败对账（PENDING_ADDED 形态）不得写登记文件", 0, manager.configWriteCount);
         manager.migrateFailedLoadedIntegrations(new StartupLoadTracker());
+        assertEquals("无失败对账（存量件形态）不得写登记文件", 0, manager.configWriteCount);
 
         Map<String, Object> node = readYmlNode();
         assertEquals("RUNNING", node.get("state"));
@@ -270,6 +280,240 @@ public class RegisteredStartupFailureMigrationTest {
         assertEquals("PENDING_UPGRADE", readYmlNode().get("state"));
     }
 
+    // ==================== 装载序推导的两种已登记处置语义（策略=业务命名枚举） ====================
+
+    /**
+     * REJECT_ALREADY_REGISTERED（add 语义）：候选坐标已在 yml/registry 推导集=输入态不合法，
+     * 必须拒绝（防 add 双并入同一坐标）。与 enable 的登记成员语义（合法输入、覆盖并入，
+     * 由 enableRetryOnFailedIntegration_clearsStaleFailureReasonOnSuccess 锁定）互斥、各归其位。
+     */
+    @Test
+    public void addDerivationRejectsAlreadyRegisteredCandidate() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(noopStub());
+
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> manager.deriveLoadOrder(integrationInfo(), new StartupLoadTracker()));
+
+        assertTrue("拒绝原因必须指向已登记坐标与 add 语义: " + error.getMessage(),
+                error.getMessage().contains("add 输入态不合法") && error.getMessage().contains(COORDINATE));
+    }
+
+    // ==================== 六级启动失败对账全覆盖（每级：boot → STOPPED+原因+可启用） ====================
+
+    /**
+     * 六级启动失败的共同断言面：boot 不抛、registry 无半加载残留、yml 迁 STOPPED+分级原因、
+     * 状态接口如实（running=false、canEnable=true）。期望原因按启动路径的失败级语义推导，
+     * 不由实际输出反推。
+     */
+    private void assertLandsFailureState(IntegrationManager manager, String expectedStage,
+            String expectedDetailFragment) throws Exception {
+        IntegrationRegistry registry = readRegistryField(manager);
+        assertNull("「" + expectedStage + "」级失败不得残留半加载实例", registry.getIntegration(COORDINATE));
+
+        Map<String, Object> node = readYmlNode();
+        assertEquals("失败件 yml 必须迁出 RUNNING", "STOPPED", node.get("state"));
+        assertEquals("enabled 保留 = 启用意图不变，下轮 boot 自动重试", Boolean.TRUE, node.get("enabled"));
+        String reason = (String) node.get("failureReason");
+        assertNotNull("失败原因必须落账", reason);
+        assertTrue("失败原因应带结构化分级: " + reason, reason.contains("type=" + expectedStage));
+        if (expectedDetailFragment != null) {
+            assertTrue("失败原因应携带该级明细: " + reason, reason.contains(expectedDetailFragment));
+        }
+
+        IntegrationStatus status = manager.getIntegrationStatus(COORDINATE);
+        assertEquals(IntegrationState.STOPPED, status.getState());
+        assertFalse("失败件不得再报 running", status.isRunning());
+        assertTrue("失败态必须可启用（自救路径畅通）", status.isCanEnable());
+    }
+
+    /** 分级① jar 缺失（扫描区隔离点账）：已登记 RUNNING 件 → 启动后 STOPPED+原因、可启用。 */
+    @Test
+    public void bootJarMissingFailure_landsFailureStateAndStaysEnableable() throws Exception {
+        writeConfig("RUNNING", null);
+        // 不落夹具 jar：user.home 已重定向到测试目录，扫描区找不到 jar 文件
+        IntegrationManager manager = managerWithStub(noopStub());
+
+        manager.loadIntegrations();
+
+        assertLandsFailureState(manager, StartupLoadTracker.STAGE_JAR_MISSING, "prevloaded-1.0.0.jar");
+    }
+
+    /** 分级② 入口类扫描失败（NO_ENTRY_CLASS 隔离点账）→ 启动后 STOPPED+原因、可启用。 */
+    @Test
+    public void bootScanFailure_landsFailureStateAndStaysEnableable() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar("requires_core: \"^4.0.0\"\n", false);
+        IntegrationManager manager = managerWithStub(noopStub());
+
+        manager.loadIntegrations();
+
+        assertLandsFailureState(manager, StartupLoadTracker.STAGE_SCAN_FAIL, null);
+    }
+
+    /** 分级③ ecat-config.yml 解析失败（隔离点账）→ 启动后 STOPPED+原因、可启用。 */
+    @Test
+    public void bootParseFailure_landsFailureStateAndStaysEnableable() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar("dependencies: [unclosed\n", true);
+        IntegrationManager manager = managerWithStub(noopStub());
+
+        manager.loadIntegrations();
+
+        assertLandsFailureState(manager, StartupLoadTracker.STAGE_PARSE_FAIL, null);
+    }
+
+    /** requires_core 版本门失败（装载入口执法点账，带版本约束明细）→ 启动后 STOPPED+原因、可启用。 */
+    @Test
+    public void bootRequiresCoreFailure_landsFailureStateAndStaysEnableable() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar("requires_core: \"^9.0.0\"\n", true);
+        IntegrationManager manager = managerWithStub(noopStub());
+
+        manager.loadIntegrations();
+
+        assertLandsFailureState(manager, StartupLoadTracker.STAGE_REQUIRES_CORE, "requires_core=^9.0.0");
+    }
+
+    /** 分级④ 依赖缺失闭包隔离（blocked 点账）→ 启动后 STOPPED+原因（含缺失坐标）、可启用。 */
+    @Test
+    public void bootDepMissingFailure_landsFailureStateAndStaysEnableable() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar("requires_core: \"^4.0.0\"\ndependencies:\n  - artifactId: missingdep\n", true);
+        IntegrationManager manager = managerWithStub(noopStub());
+
+        manager.loadIntegrations();
+
+        assertLandsFailureState(manager, StartupLoadTracker.STAGE_DEP_MISSING, "missingdep");
+    }
+
+    // ==================== 启用重试仍失败：最新原因必须落进登记（状态面可读） ====================
+
+    /**
+     * 需求「仍失败则保持失败态并给出原因」的完整语义：原因不止进启用响应，还要落登记
+     * 文件（状态仍 STOPPED）——状态接口的读者（面板/审计/e2e）读到的是本次失败原因，
+     * 不是上一轮启动的旧账。
+     */
+    @Test
+    public void enableRetryFailureWritesFreshReasonIntoRegistration() throws Exception {
+        writeConfig("STOPPED", "type=load; 上一轮启动失败(旧账)");
+        buildFixtureJar();
+        final boolean[] onStartEntered = {false};
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                onStartEntered[0] = true;
+                throw new IllegalStateException("重试仍失败(测试桩)");
+            }
+            @Override public void onPause() { }
+        });
+
+        IntegrationStatus response = manager.enableIntegration(COORDINATE);
+
+        assertTrue("桩的 onStart 必须真实执行到", onStartEntered[0]);
+        assertEquals("重试失败保持失败态", IntegrationState.STOPPED, response.getState());
+        assertTrue("启用响应应带本次失败原因: " + response.getMessage(),
+                response.getMessage().contains("启用失败: onStart 失败"));
+
+        Map<String, Object> node = readYmlNode();
+        assertEquals("STOPPED", node.get("state"));
+        String reason = (String) node.get("failureReason");
+        assertNotNull(reason);
+        assertTrue("登记必须落本次失败原因（与响应同因同文）: " + reason,
+                reason.contains("启用失败: onStart 失败"));
+        assertFalse("不得残留上一轮旧账: " + reason, reason.contains("旧账"));
+        assertEquals("状态接口应读到最新原因", reason,
+                manager.getIntegrationStatus(COORDINATE).getMessage());
+    }
+
+    // ==================== 看门狗超时边界（不回滚不迁移不翻态，状态面维持原值） ====================
+
+    /**
+     * 超时重试件状态面维持原值：上一轮失败态（STOPPED+原因）的件本轮重试 onStart 超时——
+     * 实例保留、yml 不被翻 RUNNING、上一轮失败原因保留到出现确定性结果（人工启用重试或
+     * 下轮 boot 真成功）。updateLoadedIntegrationsState 对看门狗超时坐标跳过翻 RUNNING：
+     * onStart 被硬超时跳过 ≠ 确认健康，不得清失败原因宣布「功能正常运行」。
+     * 真超时形态：系统属性给 200ms 看门狗预算，onStart 用 latch 挂住（确定性，非 sleep 猜测）。
+     */
+    @Test
+    public void timeoutRetry_keepsPreviousFailureStateAsKnownLimitation() throws Exception {
+        String originalTimeout = System.getProperty("ecat.guarded.timeout-ms");
+        System.setProperty("ecat.guarded.timeout-ms", "200");
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            writeConfig("STOPPED", "type=load; 上一轮启动失败(旧账)");
+            buildFixtureJar();
+            // 属性在 manager 构造期读入 guardedTimeoutMs 字段，须先设属性再构造
+            IntegrationManager manager = managerWithStub(new IntegrationBase() {
+                @Override public void onInit() { }
+                @Override public void onStart() {
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                @Override public void onPause() { }
+            });
+
+            manager.loadIntegrations();
+
+            IntegrationRegistry registry = readRegistryField(manager);
+            assertNotNull("超时件不回滚：实例保留（onStart 可能仍在执行）",
+                    registry.getIntegration(COORDINATE));
+            Map<String, Object> node = readYmlNode();
+            assertEquals("超时件状态面维持原值（已知限制）", "STOPPED", node.get("state"));
+            assertEquals("上一轮失败原因保留至出现确定性结果",
+                    "type=load; 上一轮启动失败(旧账)", node.get("failureReason"));
+        } finally {
+            release.countDown();
+            if (originalTimeout == null) {
+                System.clearProperty("ecat.guarded.timeout-ms");
+            } else {
+                System.setProperty("ecat.guarded.timeout-ms", originalTimeout);
+            }
+        }
+    }
+
+    /**
+     * 回滚尽力而为可能残留（unloadIntegration 吞二级异常保原始失败原因）：boot catch 回滚
+     * 失败 → registry 仍有实例 + 失败账在场。对账的 registry 在场判据必须挡住迁移
+     * （实例尚在不得谎报 STOPPED），且全程零写盘——写调用计数=0 是该判据的直接断言面。
+     */
+    @Test
+    public void rollbackResidueWithLiveInstance_isNotMigratedAndWritesNothing() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        WriteCountingManager manager = new WriteCountingManager(new IntegrationRegistry()) {
+            @Override
+            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
+                return new LoadJarResult(new IntegrationBase() {
+                    @Override public void onInit() { }
+                    @Override public void onStart() {
+                        throw new IllegalStateException("onStart 失败(测试桩)");
+                    }
+                    @Override public void onPause() { }
+                }, mock(URLClassLoader.class));
+            }
+
+            @Override
+            public void unloadIntegration(String coordinate) {
+                // 模拟「尽力回滚」失败：实例残留 registry，不出仓
+            }
+        };
+
+        manager.loadIntegrations();
+
+        IntegrationRegistry registry = readRegistryField(manager);
+        assertNotNull("回滚失败时实例残留 registry（尽力回滚语义）", registry.getIntegration(COORDINATE));
+        Map<String, Object> node = readYmlNode();
+        assertEquals("实例在场不得谎报 STOPPED", "RUNNING", node.get("state"));
+        assertNull(node.get("failureReason"));
+        assertEquals("残留件全程不得写登记文件（对账 registry 在场判据 + 翻态幂等）",
+                0, manager.configWriteCount);
+    }
+
     // ==================== 看门狗超时边界（显式不回滚不落失败态） ====================
 
     /**
@@ -282,7 +526,7 @@ public class RegisteredStartupFailureMigrationTest {
     public void timedOutOnStart_keepsInstanceAndStateAsKnownLimitation() throws Exception {
         String originalTimeout = System.getProperty("ecat.guarded.timeout-ms");
         System.setProperty("ecat.guarded.timeout-ms", "200");
-        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
         try {
             writeConfig("RUNNING", null);
             buildFixtureJar();
@@ -323,9 +567,36 @@ public class RegisteredStartupFailureMigrationTest {
                 mock(StateManager.class)) {
             @Override
             protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
-                return new LoadJarResult(stub, mock(java.net.URLClassLoader.class));
+                return new LoadJarResult(stub, mock(URLClassLoader.class));
             }
         };
+    }
+
+    /** 生命周期全空的桩实例：失败在桩之前的分级（扫描区/版本门/闭包隔离）用例复用。 */
+    private static IntegrationBase noopStub() {
+        return new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() { }
+            @Override public void onPause() { }
+        };
+    }
+
+    /**
+     * 写盘计数缝：覆盖 public updateIntegrationsConfig 计写调用数——「无失败零写」与
+     * 「残留件不写」的直接断言面（内容不变断言抓不住无条件写盘的变异）。
+     */
+    private static class WriteCountingManager extends IntegrationManager {
+        private int configWriteCount;
+
+        private WriteCountingManager(IntegrationRegistry registry) {
+            super(mock(EcatCore.class), registry, mock(StateManager.class));
+        }
+
+        @Override
+        public void updateIntegrationsConfig(Map<String, Map<String, Object>> config) {
+            configWriteCount++;
+            super.updateIntegrationsConfig(config);
+        }
     }
 
     private static IntegrationInfo integrationInfo() {
@@ -351,17 +622,27 @@ public class RegisteredStartupFailureMigrationTest {
                 yml.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    /** 夹具 jar（无依赖、requires_core ^4.0.0 与注入版本缝 4.0.0 配对、入口类占位）落位 fake user.home 本地仓路径。 */
+    /** 夹具 jar 默认形态：requires_core ^4.0.0 与注入版本缝 4.0.0 配对、入口类占位。 */
     private void buildFixtureJar() throws IOException {
-        String config = "requires_core: \"^4.0.0\"\n";
+        buildFixtureJar("requires_core: \"^4.0.0\"\n", true);
+    }
+
+    /**
+     * 参数化夹具 jar，落位 fake user.home 本地仓路径。ecatConfigYml=jar 内 ecat-config.yml
+     * 原文——坏 yaml 即解析失败夹具、requires_core ^9.0.0 即版本门夹具、dependencies 悬空
+     * 坐标即闭包隔离夹具；withEntryClass=false 时不含入口类（扫描失败夹具）。
+     */
+    private void buildFixtureJar(String ecatConfigYml, boolean withEntryClass) throws IOException {
         File jarFile = new File(testDir,
                 ".m2/repository/com/ecat/prevloaded/1.0.0/prevloaded-1.0.0.jar");
         jarFile.getParentFile().mkdirs();
         try (JarOutputStream jarOut = new JarOutputStream(new FileOutputStream(jarFile))) {
             jarOut.putNextEntry(new JarEntry("ecat-config.yml"));
-            jarOut.write(config.getBytes(StandardCharsets.UTF_8));
+            jarOut.write(ecatConfigYml.getBytes(StandardCharsets.UTF_8));
             jarOut.closeEntry();
-            copyEntryClass(jarOut);
+            if (withEntryClass) {
+                copyEntryClass(jarOut);
+            }
         }
     }
 

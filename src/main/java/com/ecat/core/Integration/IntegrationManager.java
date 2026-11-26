@@ -880,9 +880,9 @@ public class IntegrationManager {
         List<IntegrationInfo> loadOrder;
         try {
             LoadOrderResult orderResult = deriveLoadOrder(null, tracker);
-            // 分级④：依赖缺失/未启用的传递闭包隔离点账。blocked 坐标不入 loadOrder → 不进加载循环，
-            // updateLoadedIntegrationsState 不触碰其 yml 态——「被依赖方禁用导致依赖方悬空」成为
-            // 可见的合法运行态，启动报告为当次真相，yml state 保持上次已知值
+            // 分级④：依赖缺失/未启用的传递闭包隔离点账。blocked 坐标不入 loadOrder → 不进加载
+            // 循环、registry 无实例，其 yml 态由紧随的启动失败对账收口：enabled 件迁 STOPPED+
+            // 失败原因（存量件 enabled 保留、可经启用路径重试），不再是「悬空仍显示运行中」
             for (Map.Entry<String, String> blocked : orderResult.getBlockedCoordinates().entrySet()) {
                 tracker.recordFailure(blocked.getKey(), StartupLoadTracker.STAGE_DEP_MISSING,
                         blocked.getValue());
@@ -929,8 +929,8 @@ public class IntegrationManager {
                         // 「未在运行」的真值判据——否则状态对账会把残留实例翻回 RUNNING。
                         // 看门狗超时例外：超时的 onStart 可能仍在执行（GuardedExecutor 诚实
                         // 边界：忽略 interrupt 的任务占槽至自然结束），不与在跑生命周期并发
-                        // 拆卸——实例保留，状态对账按 registry 在场天然排除，超时件状态面
-                        // 维持原值属已知限制。
+                        // 拆卸——实例保留；超时件无启动失败账（recordTimeout 分列）且 registry
+                        // 在场，对账与状态翻回双重排除，状态面维持原值（已知限制）。
                         if (!startupTimedOutCoordinates.contains(info.getCoordinate())) {
                             unloadIntegration(info.getCoordinate());
                         }
@@ -1023,7 +1023,7 @@ public class IntegrationManager {
      * @return 本次推导专用的一体化装载序与隔离账
      */
     LoadOrderResult deriveLoadOrder(IntegrationInfo candidateInfo, StartupLoadTracker tracker) {
-        return deriveLoadOrder(candidateInfo, true, tracker);
+        return deriveLoadOrder(candidateInfo, ExistingCandidatePolicy.REJECT_ALREADY_REGISTERED, tracker);
     }
 
     /**
@@ -1033,15 +1033,56 @@ public class IntegrationManager {
      * 与 add 同款保留。
      */
     LoadOrderResult deriveLoadOrderForRegisteredTarget(IntegrationInfo targetInfo, StartupLoadTracker tracker) {
-        return deriveLoadOrder(targetInfo, false, tracker);
+        return deriveLoadOrder(targetInfo, ExistingCandidatePolicy.OVERWRITE_REGISTERED_TARGET, tracker);
     }
 
     /**
-     * @param rejectExistingCandidate true=add 语义：候选已出现在 yml/registry 推导集=输入
-     *                                态不合法，抛（防 add 双并入）；false=enable 语义：目标
-     *                                是登记成员，已在集=覆盖并入
+     * 装载序推导遇「候选坐标已在 yml/registry 推导集」的处置策略。策略参数用业务命名
+     * 枚举表达（布尔位读分支点只能靠注释还原语义），判定收进枚举自身，值名=行为真话。
      */
-    private LoadOrderResult deriveLoadOrder(IntegrationInfo candidateInfo, boolean rejectExistingCandidate,
+    enum ExistingCandidatePolicy {
+        /**
+         * add 语义：候选已登记=输入态不合法，抛（防 add 双并入——同一坐标重复入图）。
+         */
+        REJECT_ALREADY_REGISTERED {
+            @Override
+            void rejectIfIllegal(IntegrationInfo candidate, Map<String, IntegrationInfo> graphInfos) {
+                if (graphInfos.containsKey(candidate.getCoordinate())) {
+                    throw new IllegalStateException(
+                            "候选集成已出现在 yml/registry 推导集中，add 输入态不合法: "
+                                    + candidate.getCoordinate());
+                }
+            }
+        },
+        /**
+         * enable 语义：目标是 yml 已登记成员（失败态经启用路径重试时坐标已在推导集），
+         * 已在集=合法输入，覆盖并入（用例锁：失败态启用重试必须放行）。
+         */
+        OVERWRITE_REGISTERED_TARGET {
+            @Override
+            void rejectIfIllegal(IntegrationInfo candidate, Map<String, IntegrationInfo> graphInfos) {
+                // 已登记属合法输入：覆盖并入，不校验
+            }
+        };
+
+        /**
+         * 候选入图前的合法性判定。
+         *
+         * @param candidate  待并入的候选集成信息
+         * @param graphInfos 当前推导集（yml 扫描 + registry 快照已并入）
+         */
+        abstract void rejectIfIllegal(IntegrationInfo candidate, Map<String, IntegrationInfo> graphInfos);
+    }
+
+    /**
+     * 统一装载序推导（启动 / add 热加载 / enable 重试三入口共用）。
+     *
+     * @param candidateInfo add 热加载尚未写入 yml 的候选集成、enable 的登记成员目标；启动推导传 null
+     * @param policy        候选坐标已在推导集时的处置策略（add=拒绝，enable=覆盖并入）
+     * @param tracker       启动健康报告追踪器；运行时推导传 null
+     * @return 本次推导专用的一体化装载序与隔离账
+     */
+    private LoadOrderResult deriveLoadOrder(IntegrationInfo candidateInfo, ExistingCandidatePolicy policy,
             StartupLoadTracker tracker) {
         Map<String, Map<String, Object>> integrationsConfig = loadIntegrationsConfig();
         Map<String, Object> itgs = integrationsConfig.getOrDefault("integrations", new HashMap<>());
@@ -1072,13 +1113,9 @@ public class IntegrationManager {
         }
 
         if (candidateInfo != null) {
-            String coordinate = candidateInfo.getCoordinate();
-            if (rejectExistingCandidate && graphInfos.containsKey(coordinate)) {
-                throw new IllegalStateException(
-                    "候选集成已出现在 yml/registry 推导集中，add 输入态不合法: " + coordinate);
-            }
-            graphInfos.put(coordinate, candidateInfo);
-            dependencyMap.put(coordinate, dependencyCoordinatesOf(candidateInfo));
+            policy.rejectIfIllegal(candidateInfo, graphInfos);
+            graphInfos.put(candidateInfo.getCoordinate(), candidateInfo);
+            dependencyMap.put(candidateInfo.getCoordinate(), dependencyCoordinatesOf(candidateInfo));
         }
 
         LoadOrderResult result = JarDependencyLoader.getLoadOrder(
@@ -1133,8 +1170,10 @@ public class IntegrationManager {
                     File jarFile = new File(jarPath);
 
                     if (!jarFile.exists()) {
-                        // 分级①jar 缺失：补点账（现状静默 continue 的另一半不对称在此收口）
-                        tracker.recordFailure(key, StartupLoadTracker.STAGE_JAR_MISSING);
+                        // 分级①jar 缺失：补点账（现状静默 continue 的另一半不对称在此收口）；
+                        // 明细带 jar 路径，供启动失败对账落账（对账拒绝无明细的猜测性迁移）
+                        tracker.recordFailure(key, StartupLoadTracker.STAGE_JAR_MISSING,
+                                "jarPath=" + jarPath);
                         log.error("JAR 文件不存在: " + jarPath);
                         continue;
                     }
@@ -1145,8 +1184,9 @@ public class IntegrationManager {
                         className = JarDependencyLoader.scanIntegrationEntryClass(jarFile);
                     } catch (JarScanException e) {
                         // 分级②扫描失败：从 System.err+RuntimeException 杀 boot 降级为坐标隔离——
-                        // 入口类扫不出的 jar 无法安全加载，拒载该集成即可，不支持杀全部
-                        tracker.recordFailure(key, StartupLoadTracker.STAGE_SCAN_FAIL);
+                        // 入口类扫不出的 jar 无法安全加载，拒载该集成即可，不支持杀全部；
+                        // 明细=扫描异常消息，供启动失败对账落账
+                        tracker.recordFailure(key, StartupLoadTracker.STAGE_SCAN_FAIL, e.getMessage());
                         log.error("扫描 JAR 入口类失败 [" + key + "]: " + e.getMessage());
                         continue;
                     }
@@ -1157,8 +1197,9 @@ public class IntegrationManager {
                         info = JarDependencyLoader.readPartialIntegrationInfoFromJar(jarFile);
                     } catch (IntegrationConfigParseException e) {
                         // 分级③解析失败：明确异常显形（jarPath+原因链），隔离点账，
-                        // 坏 jar 不以「无依赖无 requires_core」默认形态混入加载序
-                        tracker.recordFailure(key, StartupLoadTracker.STAGE_PARSE_FAIL);
+                        // 坏 jar 不以「无依赖无 requires_core」默认形态混入加载序；
+                        // 明细=解析异常消息，供启动失败对账落账
+                        tracker.recordFailure(key, StartupLoadTracker.STAGE_PARSE_FAIL, e.getMessage());
                         log.error("解析 ecat-config.yml 失败 [" + key + "]: " + e.getMessage());
                         continue;
                     }
@@ -1814,6 +1855,12 @@ public class IntegrationManager {
                 log.error("启用集成失败: {} - {}", coordinate, e.getMessage(), e);
                 // 回滚半加载残留，保持 disabled/STOPPED（不写 RUNNING、不发 ACTIVE 事件）
                 unloadIntegration(coordinate);
+                // 本次失败原因落进登记（「保持失败态并给出原因」对状态接口的读者同样成立）：
+                // 状态面读到的是本次启用失败原因，不是上一轮启动/启用的旧账；与响应 message 同因同文
+                integrationConfig.put("state", IntegrationState.STOPPED.name());
+                integrationConfig.put("failureReason", "启用失败: " + e.getMessage());
+                integrationConfig.put("update", new Date().toString());
+                updateIntegrationsConfig(config);
                 return IntegrationStatus.builder()
                     .coordinate(coordinate)
                     .state(IntegrationState.STOPPED)
@@ -1977,6 +2024,14 @@ public class IntegrationManager {
 
                     // 如果状态是 PENDING_ADDED 或其他非 RUNNING 状态，更新为 RUNNING
                     if (!IntegrationState.RUNNING.name().equals(currentState)) {
+                        // 看门狗超时件不翻 RUNNING：onStart 被硬超时跳过≠确认健康，实例虽在
+                        // 也不清失败原因宣布正常——状态面维持原值，与回滚/对账的排除口径一致，
+                        // 等确定性结果（人工启用重试或下轮 boot 真成功）再迁移
+                        if (startupTimedOutCoordinates.contains(coordinate)) {
+                            log.info("集成 {} onStart 本轮看门狗超时，状态面维持原值 {}（不翻 RUNNING）",
+                                    coordinate, currentState);
+                            continue;
+                        }
                         // 检查集成是否真的已加载
                         if (integrationRegistry.getIntegration(coordinate) != null) {
                             integrationConfig.put("state", IntegrationState.RUNNING.name());
@@ -1997,17 +2052,111 @@ public class IntegrationManager {
     }
 
     /**
-     * 启动装载失败对账：把已给过重启机会且本轮装载失败的 PENDING_ADDED 迁回可操作态。
-     *
-     * <p>迁移边界刻意收窄：enabled=true、state=PENDING_ADDED、失败账为
-     * dep-missing/requires-core/load，且 registry 中没有该坐标实例。后两类 PENDING 态
-     * （PENDING_UPGRADE/PENDING_REMOVED）重启失败语义不同，本方法不扩。已注册实例
-     * 说明失败发生在装载后的恢复段，不属「启动装载失败」，留给既有状态对账处理。
-     *
-     * <p>失败原因取 tracker 的结构化明细，不解析日志文本；yml 版本坐标保留，
-     * failureReason 采用 {@code type=<stage>; <原始明细>} 形态供 API message 展示。
+     * 启动装载失败对账（新装件形态）：把已给过重启机会且本轮装载失败的 PENDING_ADDED 迁回
+     * 可操作态——失败即停用待查（enabled 置 false），避免下轮 boot 自动重试坏件。
      */
     void migrateFailedPendingAddedIntegrations(StartupLoadTracker tracker) {
+        migrateStartupFailures(tracker, StartupFailureMigrationKind.NEWLY_ADDED);
+    }
+
+    /**
+     * 启动失败对账（存量件形态）：把「已登记且此前加载成功」的集成在本轮 boot 的启动失败
+     * 如实落状态——yml 迁 STOPPED + failureReason，enabled 保留（用户启用意图不变）：
+     * 下轮 boot 自动重试自愈，依赖方的启用依赖检查（只看 enabled 字段）不被连带堵死。
+     * 恢复路径：失败态 canEnable=true，产品启用接口全量加载重试；重试成功清 failureReason，
+     * 下轮 boot 成功则由 {@link #updateLoadedIntegrationsState} 翻回 RUNNING。
+     */
+    void migrateFailedLoadedIntegrations(StartupLoadTracker tracker) {
+        migrateStartupFailures(tracker, StartupFailureMigrationKind.PREVIOUSLY_LOADED);
+    }
+
+    /**
+     * 启动失败对账的两种迁移形态（策略参数用业务命名枚举区分，替代两份逐行复制的对账循环）。
+     */
+    private enum StartupFailureMigrationKind {
+        /**
+         * 新装件：add 后尚未经一次成功 boot（yml state=PENDING_ADDED），首次装载即失败——
+         * 从未成功装载过，失败即停用待查。
+         */
+        NEWLY_ADDED {
+            @Override
+            boolean matchesYmlState(String state) {
+                return IntegrationState.PENDING_ADDED.name().equals(state);
+            }
+
+            @Override
+            void applyFailureState(Map<String, Object> integrationConfig, String failureReason) {
+                integrationConfig.put("enabled", false);
+                integrationConfig.put("state", IntegrationState.STOPPED.name());
+                integrationConfig.put("failureReason", failureReason);
+            }
+
+            @Override
+            String logHeadline() {
+                return "启动装载失败，PENDING_ADDED 迁移 STOPPED";
+            }
+        },
+        /**
+         * 存量件：此前加载成功（yml state=RUNNING/缺省——读侧对 enabled+缺省即按 RUNNING
+         * 显示，二者同源——或 STOPPED），本轮 boot 启动失败。enabled 保持 true；上轮已
+         * STOPPED 的件重试仍失败时原因刷新为本轮失败账，不留旧账。
+         */
+        PREVIOUSLY_LOADED {
+            @Override
+            boolean matchesYmlState(String state) {
+                return IntegrationState.RUNNING.name().equals(state)
+                        || state == null
+                        || IntegrationState.STOPPED.name().equals(state);
+            }
+
+            @Override
+            void applyFailureState(Map<String, Object> integrationConfig, String failureReason) {
+                integrationConfig.put("state", IntegrationState.STOPPED.name());
+                integrationConfig.put("failureReason", failureReason);
+            }
+
+            @Override
+            String logHeadline() {
+                return "本轮启动失败，迁移 STOPPED（enabled 保留，可经启用路径重试）";
+            }
+        };
+
+        /** 该形态认账的 yml state 前置谓词；PENDING_UPGRADE/PENDING_REMOVED 重启失败语义不同，不收。 */
+        abstract boolean matchesYmlState(String state);
+
+        /** 把失败态落到单条登记节点（enabled 处理随形态不同：新装件停用待查，存量件保留意图）。 */
+        abstract void applyFailureState(Map<String, Object> integrationConfig, String failureReason);
+
+        /** log.error 的事件头（含状态去向与可操作性提示）。 */
+        abstract String logHeadline();
+    }
+
+    /**
+     * 启动失败对账公共循环：把「enabled=true、state 匹配形态谓词、registry 无实例、tracker
+     * 有启动失败账」的登记件迁到失败态（STOPPED + 结构化原因），任一条不满足即跳过。
+     *
+     * <p>registry 有实例不迁：实例在场=失败发生在装载后的恢复段（如超时件）或回滚残留
+     * （unloadIntegration 尽力而为、二级异常吞掉保原始失败原因），不属「启动装载失败」，
+     * 谎报 STOPPED 会与在跑/残留实例矛盾。
+     *
+     * <p>认账的失败级=六级全集，各级的实例残留与回滚适用性（以启动路径代码为准）：
+     * <ul>
+     * <li>dep-missing：装载序推导闭包隔离点账，坐标从未进入加载循环 → 无实例，无需回滚；</li>
+     * <li>jar-missing / scan-fail / parse-fail：启动扫描区隔离点账，坐标不入 loadOrder →
+     * 无实例，无需回滚；</li>
+     * <li>requires-core：版本门在装载入口（任何注册动作之前）上抛 → boot catch 回滚
+     * （unloadIntegration 对未注册坐标为空操作）；</li>
+     * <li>load：装载/生命周期中途失败 → boot catch 回滚半加载实例。</li>
+     * </ul>
+     * 看门狗超时件不入本对账：超时单独记账（recordTimeout，无失败级账）且实例保留，
+     * registry 在场天然排除；状态面维持原值（{@link #updateLoadedIntegrationsState} 同口径
+     * 跳过翻态），属已知限制。
+     *
+     * <p>失败原因取 tracker 的结构化明细，不解析日志文本；缺明细显式抛（拒绝猜测性迁移）；
+     * yml 版本坐标保留，failureReason 采用 {@code type=<stage>; <原始明细>} 形态供 API
+     * message 展示。
+     */
+    private void migrateStartupFailures(StartupLoadTracker tracker, StartupFailureMigrationKind kind) {
         Map<String, Map<String, Object>> config = loadIntegrationsConfig();
         Map<String, Object> integrations = config.getOrDefault("integrations", new HashMap<>());
         boolean needsUpdate = false;
@@ -2022,16 +2171,13 @@ public class IntegrationManager {
             Boolean enabled = (Boolean) integrationConfig.get("enabled");
             String currentState = (String) integrationConfig.get("state");
             if (!Boolean.TRUE.equals(enabled)
-                    || !IntegrationState.PENDING_ADDED.name().equals(currentState)
+                    || !kind.matchesYmlState(currentState)
                     || integrationRegistry.getIntegration(coordinate) != null) {
                 continue;
             }
 
             String failureStage = tracker.getFailureStage(coordinate);
-            boolean isStartupLoadFailure = StartupLoadTracker.STAGE_DEP_MISSING.equals(failureStage)
-                    || StartupLoadTracker.STAGE_REQUIRES_CORE.equals(failureStage)
-                    || StartupLoadTracker.STAGE_LOAD.equals(failureStage);
-            if (!isStartupLoadFailure) {
+            if (!isStartupFailureStage(failureStage)) {
                 continue;
             }
 
@@ -2042,12 +2188,10 @@ public class IntegrationManager {
             }
 
             String failureReason = "type=" + failureStage + "; " + failureDetail;
-            integrationConfig.put("enabled", false);
-            integrationConfig.put("state", IntegrationState.STOPPED.name());
-            integrationConfig.put("failureReason", failureReason);
+            kind.applyFailureState(integrationConfig, failureReason);
             integrationConfig.put("update", new Date().toString());
             needsUpdate = true;
-            log.error("集成 {} 启动装载失败，PENDING_ADDED 迁移 STOPPED: {}", coordinate, failureReason);
+            log.error("集成 {} {}: {}", coordinate, kind.logHeadline(), failureReason);
         }
 
         if (needsUpdate) {
@@ -2056,74 +2200,16 @@ public class IntegrationManager {
     }
 
     /**
-     * 启动失败对账（存量件）：把「已登记且此前加载成功」的集成在本轮 boot 的启动失败
-     * 如实落状态——yml 迁 STOPPED + failureReason，enabled 保留。
-     *
-     * <p>与 {@link #migrateFailedPendingAddedIntegrations} 的分工：那边管从未成功装载过的
-     * PENDING_ADDED 新装件（失败即停用待查），这边管存量件某轮启动失败——enabled 保持
-     * true（用户启用意图不变）：下轮 boot 自动重试自愈，依赖方的启用依赖检查（只看
-     * enabled 字段）不被连带堵死，依赖方可独立启用。谓词=enabled=true、yml state 为
-     * RUNNING/缺省（读侧对 enabled+缺省即按 RUNNING 显示，二者同源）或 STOPPED（上轮
-     * 已失败、本轮重试仍失败——原因必须刷新为本轮失败账，不留旧账）、tracker 有启动
-     * 装载失败账（dep-missing/requires-core/load）、registry 无实例——boot catch 已回滚
-     * 半加载残留后必真；看门狗超时件实例仍在，天然排除（超时 onStart 可能仍在执行，
-     * 不落失败态是显式边界，其状态面维持原值属已知限制）。
-     * PENDING_UPGRADE/PENDING_REMOVED 的重启失败语义不同，本方法不扩。
-     *
-     * <p>恢复路径：失败态 canEnable=true，产品启用接口全量加载重试；重试成功清
-     * failureReason，下轮 boot 成功则由 {@link #updateLoadedIntegrationsState} 翻回 RUNNING。
+     * 启动失败对账认账的失败级全集（{@link StartupLoadTracker} 的六级词汇表）。entry-restore
+     * 类失败级与运行期失败级不在此列——它们不是「启动装载失败」。
      */
-    void migrateFailedLoadedIntegrations(StartupLoadTracker tracker) {
-        Map<String, Map<String, Object>> config = loadIntegrationsConfig();
-        Map<String, Object> integrations = config.getOrDefault("integrations", new HashMap<>());
-        boolean needsUpdate = false;
-
-        for (Map.Entry<String, Object> entry : integrations.entrySet()) {
-            String coordinate = entry.getKey();
-            if (!(entry.getValue() instanceof Map)) {
-                continue;
-            }
-            @SuppressWarnings("unchecked")
-            Map<String, Object> integrationConfig = (Map<String, Object>) entry.getValue();
-            Boolean enabled = (Boolean) integrationConfig.get("enabled");
-            String currentState = (String) integrationConfig.get("state");
-            // 存量判据：RUNNING/缺省（读侧按 RUNNING 显示）或已是失败态 STOPPED——
-            // 重试仍失败时原因要刷新为本轮失败账，不留旧账
-            boolean previouslyLoadedOrFailed = IntegrationState.RUNNING.name().equals(currentState)
-                    || currentState == null
-                    || IntegrationState.STOPPED.name().equals(currentState);
-            if (!Boolean.TRUE.equals(enabled)
-                    || !previouslyLoadedOrFailed
-                    || integrationRegistry.getIntegration(coordinate) != null) {
-                continue;
-            }
-
-            String failureStage = tracker.getFailureStage(coordinate);
-            boolean isStartupLoadFailure = StartupLoadTracker.STAGE_DEP_MISSING.equals(failureStage)
-                    || StartupLoadTracker.STAGE_REQUIRES_CORE.equals(failureStage)
-                    || StartupLoadTracker.STAGE_LOAD.equals(failureStage);
-            if (!isStartupLoadFailure) {
-                continue;
-            }
-
-            String failureDetail = tracker.getFailureDetail(coordinate);
-            if (failureDetail == null || failureDetail.trim().isEmpty()) {
-                throw new IllegalStateException(
-                        "启动装载失败缺少结构化明细，拒绝猜测性迁移: " + coordinate + ":" + failureStage);
-            }
-
-            String failureReason = "type=" + failureStage + "; " + failureDetail;
-            integrationConfig.put("state", IntegrationState.STOPPED.name());
-            integrationConfig.put("failureReason", failureReason);
-            integrationConfig.put("update", new Date().toString());
-            needsUpdate = true;
-            log.error("集成 {} 本轮启动失败，RUNNING 迁移 STOPPED（enabled 保留，可经启用路径重试）: {}",
-                    coordinate, failureReason);
-        }
-
-        if (needsUpdate) {
-            updateIntegrationsConfig(config);
-        }
+    private static boolean isStartupFailureStage(String failureStage) {
+        return StartupLoadTracker.STAGE_DEP_MISSING.equals(failureStage)
+                || StartupLoadTracker.STAGE_REQUIRES_CORE.equals(failureStage)
+                || StartupLoadTracker.STAGE_JAR_MISSING.equals(failureStage)
+                || StartupLoadTracker.STAGE_SCAN_FAIL.equals(failureStage)
+                || StartupLoadTracker.STAGE_PARSE_FAIL.equals(failureStage)
+                || StartupLoadTracker.STAGE_LOAD.equals(failureStage);
     }
 
     /**
