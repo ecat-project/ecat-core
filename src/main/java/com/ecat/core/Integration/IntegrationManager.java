@@ -71,6 +71,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -466,6 +467,57 @@ public class IntegrationManager {
             Thread.currentThread().interrupt();
             throw new RuntimeException("onStart 等待被中断: " + coordinate, e);
         }
+    }
+
+    /**
+     * 失败原因文本拼接根因链：登记文件与状态接口面向人读，最常见的 onStart 失败（库连不上、
+     * 端口占用、设备不可达）根因只在 cause 链里，只取最外层消息时读者看到的是
+     * 「onStart 失败: <坐标>」，排障仍须翻日志——把各层根因按「外层在前、根因在后」
+     * 接在既有前缀形态之后（前缀语义不变，对既有读 failureReason 的调用方零影响）。
+     *
+     * <p>防御边界（坏异常不得拖死启动）：cause 链从 failure 的 cause 起最多向下 8 层；
+     * IdentityHashMap 防环（cause 链理论无环，但不受信实现可能自环）；消息为空的层整层
+     * 跳过，不拼出「: null」尾巴。只走异常对象，不解析日志文本。
+     */
+    private static final int ROOT_CAUSE_MAX_DEPTH = 8;
+    private static final String ROOT_CAUSE_SEPARATOR = " ← ";
+
+    private static String appendRootCauseChain(String baseReason, Throwable failure) {
+        StringBuilder text = new StringBuilder(baseReason);
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        visited.add(failure);
+        int depth = 0;
+        Throwable layer = failure.getCause();
+        while (layer != null && !visited.contains(layer) && depth < ROOT_CAUSE_MAX_DEPTH) {
+            visited.add(layer);
+            String message = layer.getMessage();
+            if (message != null && !message.trim().isEmpty()) {
+                text.append(ROOT_CAUSE_SEPARATOR)
+                        .append(layer.getClass().getSimpleName())
+                        .append(": ")
+                        .append(message);
+            }
+            layer = layer.getCause();
+            depth++;
+        }
+        return text.toString();
+    }
+
+    /**
+     * 登记原因整体封顶：超长异常消息不得撑爆登记文件与状态接口文本。封顶施于
+     * <b>最终文本</b>（各装配点出口），不施于中间明细——对账处还会拼 {@code type=<级>; }
+     * 前缀，若在明细层先封顶，前缀会把最终文本顶破上限（实测 500+11=511）。
+     * 超出 {@value #FAILURE_REASON_MAX_LENGTH} 字符截断并标注已截断。
+     */
+    private static final int FAILURE_REASON_MAX_LENGTH = 500;
+    private static final String FAILURE_REASON_TRUNCATION_MARKER = "…(已截断)";
+
+    private static String capFailureReason(String reason) {
+        if (reason.length() <= FAILURE_REASON_MAX_LENGTH) {
+            return reason;
+        }
+        return reason.substring(0, FAILURE_REASON_MAX_LENGTH
+                - FAILURE_REASON_TRUNCATION_MARKER.length()) + FAILURE_REASON_TRUNCATION_MARKER;
     }
 
     /**
@@ -921,8 +973,11 @@ public class IntegrationManager {
                                         + ", reason=" + e.getMessage());
                         log.error("集成 " + info.getArtifactId() + " 加载失败(版本门): " + e.getMessage());
                     } catch (Exception e) {
+                        // 失败明细带根因链：onStart 失败的根因（库连不上等）在 cause 链里，
+                        // 只取最外层消息时登记与状态接口读到的等于「某件启动失败」
                         tracker.recordFailure(info.getCoordinate(), StartupLoadTracker.STAGE_LOAD,
-                                "exception=" + e.getClass().getName() + ", reason=" + e.getMessage());
+                                appendRootCauseChain("exception=" + e.getClass().getName()
+                                        + ", reason=" + e.getMessage(), e));
                         log.error("集成 " + info.getArtifactId() + " 加载失败: " + e.getMessage(), e);
                         // 与 enable 路径既有回滚对齐：loadSingleIntegration 先 register 后
                         // onInit/onStart，失败即清半加载残留（实例+flow），registry 缺席才是
@@ -1858,15 +1913,18 @@ public class IntegrationManager {
                 // 回滚半加载残留，保持 disabled/STOPPED（不写 RUNNING、不发 ACTIVE 事件）
                 unloadIntegration(coordinate);
                 // 本次失败原因落进登记（「保持失败态并给出原因」对状态接口的读者同样成立）：
-                // 状态面读到的是本次启用失败原因，不是上一轮启动/启用的旧账；与响应 message 同因同文
+                // 状态面读到的是本次启用失败原因，不是上一轮启动/启用的旧账；与响应 message 同因同文；
+                // 带根因链——启用重试失败的根因（库连不上等）在 cause 链里
+                String enableFailureReason = capFailureReason(
+                        appendRootCauseChain("启用失败: " + e.getMessage(), e));
                 integrationConfig.put("state", IntegrationState.STOPPED.name());
-                integrationConfig.put("failureReason", "启用失败: " + e.getMessage());
+                integrationConfig.put("failureReason", enableFailureReason);
                 integrationConfig.put("update", new Date().toString());
                 updateIntegrationsConfig(config);
                 return IntegrationStatus.builder()
                     .coordinate(coordinate)
                     .state(IntegrationState.STOPPED)
-                    .message("启用失败: " + e.getMessage())
+                    .message(enableFailureReason)
                     .isLocked(false)
                     .canEnable(true)
                     .canDisable(false)
@@ -2150,13 +2208,14 @@ public class IntegrationManager {
      * （unloadIntegration 对未注册坐标为空操作）；</li>
      * <li>load：装载/生命周期中途失败 → boot catch 回滚半加载实例。</li>
      * </ul>
-     * 看门狗超时件不入本对账：实例保留（不与仍在执行的 onStart 并发拆卸），它虽然同样带
+     * 看门狗超时件不入本对账：实例保留（不与可能仍在执行的 onStart 并发拆卸），它虽然同样带
      * 一笔 load 级失败账，但「registry 无实例」判据把它排除在外；状态面维持原值另由
      * {@link #updateLoadedIntegrationsState} 跳过超时坐标保证，属已知限制。
      *
-     * <p>失败原因取 tracker 的结构化明细，不解析日志文本；缺明细显式抛（拒绝猜测性迁移）；
-     * yml 版本坐标保留，failureReason 采用 {@code type=<stage>; <原始明细>} 形态供 API
-     * message 展示。
+     * <p>失败原因取 tracker 的结构化明细（load 级明细由 boot catch 带 cause 链根因），
+     * 不解析日志文本；缺明细显式抛（拒绝猜测性迁移）；yml 版本坐标保留，failureReason
+     * 采用 {@code type=<stage>; <原始明细>} 形态供 API message 展示，整体封顶
+     * （超长异常消息不撑爆登记文件）。
      */
     private void migrateStartupFailures(StartupLoadTracker tracker, StartupFailureMigrationKind kind) {
         Map<String, Map<String, Object>> config = loadIntegrationsConfig();
@@ -2189,7 +2248,8 @@ public class IntegrationManager {
                         "启动装载失败缺少结构化明细，拒绝猜测性迁移: " + coordinate + ":" + failureStage);
             }
 
-            String failureReason = "type=" + failureStage + "; " + failureDetail;
+            // 封顶施于最终文本：明细（含 load 级根因链）可能很长，前缀拼上后统一封顶
+            String failureReason = capFailureReason("type=" + failureStage + "; " + failureDetail);
             kind.applyFailureState(integrationConfig, failureReason);
             integrationConfig.put("update", new Date().toString());
             needsUpdate = true;

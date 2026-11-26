@@ -27,6 +27,7 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URLClassLoader;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -425,6 +426,194 @@ public class RegisteredStartupFailureMigrationTest {
         assertFalse("不得残留上一轮旧账: " + reason, reason.contains("旧账"));
         assertEquals("状态接口应读到最新原因", reason,
                 manager.getIntegrationStatus(COORDINATE).getMessage());
+    }
+
+    // ==================== 失败原因带根因链 ====================
+
+    /**
+     * load 级失败原因必须带 cause 链根因：最常见的 onStart 失败（库连不上、端口占用、
+     * 设备不可达）根因只在 cause 链里，只取最外层消息时状态面读到的是「onStart 失败: <坐标>」，
+     * 排障仍须翻日志——各层按「外层在前、根因在后」接在既有前缀之后。
+     */
+    @Test
+    public void bootFailureReasonCarriesRootCauseChain() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        final boolean[] onStartEntered = {false};
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                onStartEntered[0] = true;
+                throw new RuntimeException("外层包装(测试桩)",
+                        new IllegalStateException("嵌入应用启动失败(测试桩)",
+                                new UnknownHostException("pg(测试桩根因)")));
+            }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        assertTrue("桩的 onStart 必须真实执行到", onStartEntered[0]);
+        String reason = (String) readYmlNode().get("failureReason");
+        assertTrue("既有前缀形态保留: " + reason,
+                reason.contains("type=load") && reason.contains("onStart 失败"));
+        assertTrue("最深层根因必须进入登记原因: " + reason, reason.contains("pg(测试桩根因)"));
+        assertTrue("中间层同样有诊断价值: " + reason, reason.contains("嵌入应用启动失败(测试桩)"));
+        assertTrue("层序：外层在前、根因在后: " + reason,
+                reason.indexOf("外层包装(测试桩)") < reason.indexOf("pg(测试桩根因)"));
+        assertFalse("不拼「: null」尾巴: " + reason, reason.contains("null"));
+    }
+
+    /** 消息为空的 cause 层整层跳过：根因在其后的层仍须到达，不得出现空分隔或 null 尾巴。 */
+    @Test
+    public void bootFailureReasonSkipsBlankCauseLayers() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                // 中间层无消息（无参构造的常见形态）：整层跳过，不能挡住它后面的根因
+                RuntimeException blankMid = new RuntimeException((String) null,
+                        new IllegalStateException("根因在空消息层之后(测试桩)"));
+                throw new RuntimeException("外层包装(测试桩)", blankMid);
+            }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertTrue("空消息层之后的根因必须仍可达: " + reason,
+                reason.contains("根因在空消息层之后(测试桩)"));
+        assertFalse("空消息层整层跳过，不拼「: null」: " + reason, reason.contains("null"));
+        assertFalse("不得出现空分隔: " + reason, reason.contains("← ←"));
+    }
+
+    /**
+     * cause 链深度封顶（向下最多 8 层）：被捕获异常的 cause 起逐层计数——本场景桩外层占
+     * 第 1 层、合成链占第 2~9 层，第 8 层（合成链「第7层」）是最后可达层；不受信实现可能
+     * 构造自引用长链，封顶防止拼出超长原因文本拖死启动。
+     */
+    @Test
+    public void bootFailureReasonTruncatesDeepChainAtDepthLimit() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        Throwable chain = new IllegalStateException("第12层根因(测试桩)");
+        for (int i = 11; i >= 1; i--) {
+            chain = new RuntimeException("第" + i + "层根因(测试桩)", chain);
+        }
+        final Throwable deepest = chain;
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new RuntimeException("外层包装(测试桩)", deepest);
+            }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertTrue("深度限内最深层应保留: " + reason, reason.contains("第7层根因(测试桩)"));
+        assertFalse("超出深度限的层不得出现: " + reason, reason.contains("第8层根因"));
+        assertFalse(reason.contains("第12层根因"));
+    }
+
+    /** 超长异常消息封顶（整体 ≤500 字符）：截断必须标注，防止坏异常把登记文件撑爆。 */
+    @Test
+    public void bootFailureReasonCapsLengthWithTruncationMarker() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        StringBuilder giant = new StringBuilder("超大根因:");
+        for (int i = 0; i < 2000; i++) {
+            giant.append('长');
+        }
+        final String giantMessage = giant.toString();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new RuntimeException("外层包装(测试桩)",
+                        new IllegalStateException(giantMessage));
+            }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertTrue("登记原因必须封顶(len=" + reason.length() + "): " + reason, reason.length() <= 500);
+        assertTrue("截断必须标注: " + reason, reason.endsWith("…(已截断)"));
+    }
+
+    /** 启用失败原因同样带根因链：登记与启用响应同因同文的既有契约在根因链上延续。 */
+    @Test
+    public void enableFailureReasonCarriesRootCauseChain() throws Exception {
+        writeConfig("STOPPED", "type=load; 上一轮启动失败(旧账)");
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new RuntimeException("外层包装(测试桩)",
+                        new IllegalStateException("嵌入应用启动失败(测试桩根因)"));
+            }
+            @Override public void onPause() { }
+        });
+
+        IntegrationStatus response = manager.enableIntegration(COORDINATE);
+
+        assertEquals("重试失败保持失败态", IntegrationState.STOPPED, response.getState());
+        assertTrue("启用响应应带既有前缀与根因: " + response.getMessage(),
+                response.getMessage().contains("启用失败: onStart 失败")
+                        && response.getMessage().contains("嵌入应用启动失败(测试桩根因)"));
+        String reason = (String) readYmlNode().get("failureReason");
+        assertFalse("不得残留上一轮旧账: " + reason, reason.contains("旧账"));
+        assertEquals("登记与响应同因同文", reason, response.getMessage());
+    }
+
+    /** 无 cause 的失败（装载段直接抛、不经看门狗包装）：原因与既有形态逐字一致。 */
+    @Test
+    public void bootFailureWithoutCause_keepsExactReasonFormat() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        IntegrationManager manager = new IntegrationManager(mock(EcatCore.class),
+                new IntegrationRegistry(), mock(StateManager.class)) {
+            @Override
+            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) throws Exception {
+                throw new IllegalStateException("装载失败(测试桩)");
+            }
+        };
+
+        manager.loadIntegrations();
+
+        assertEquals("无 cause 时不得多出空根因分隔",
+                "type=load; exception=java.lang.IllegalStateException, reason=装载失败(测试桩)",
+                readYmlNode().get("failureReason"));
+    }
+
+    /** 已加载件恢复运行直接调 onStart（不经看门狗包装）：无 cause 时逐字保持既有形态。 */
+    @Test
+    public void enableFailureWithoutCause_keepsExactReasonFormat() throws Exception {
+        writeConfig("STOPPED", "type=load; 上一轮启动失败(旧账)");
+        IntegrationRegistry registry = new IntegrationRegistry();
+        IntegrationBase live = new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new IllegalStateException("恢复运行失败(测试桩)");
+            }
+            @Override public void onPause() { }
+        };
+        live.loadOption = new IntegrationLoadOption(mock(URLClassLoader.class));
+        live.loadOption.setIntegrationInfo(integrationInfo());
+        registry.register(COORDINATE, live);
+        IntegrationManager manager = new IntegrationManager(mock(EcatCore.class), registry,
+                mock(StateManager.class));
+
+        IntegrationStatus response = manager.enableIntegration(COORDINATE);
+
+        assertEquals(IntegrationState.STOPPED, response.getState());
+        assertEquals("无 cause 时启用失败原因与既有形态逐字一致",
+                "启用失败: 恢复运行失败(测试桩)", response.getMessage());
+        assertEquals("启用失败: 恢复运行失败(测试桩)", readYmlNode().get("failureReason"));
     }
 
     // ==================== 看门狗超时边界（不回滚不迁移不翻态，状态面维持原值） ====================
