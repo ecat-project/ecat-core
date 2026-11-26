@@ -616,6 +616,132 @@ public class RegisteredStartupFailureMigrationTest {
         assertEquals("启用失败: 恢复运行失败(测试桩)", readYmlNode().get("failureReason"));
     }
 
+    /**
+     * 封顶截断不得切在增补平面字符的代理对中间：根因消息含 emoji / CJK 扩展 B 这类
+     * 代理对字符且切点压在代理对上时，按 UTF-16 单元硬切会留下孤立高代理项——SnakeYAML
+     * 写登记文件即抛 YAMLException 并逃出 loadIntegrations/enableIntegration，坏异常
+     * 拖死启动，与根因链装配的防御边界自述相悖。切点奇偶由前缀总长决定，两种垫宽各跑
+     * 一遍保证必有一遍压中代理对；截断结果还须能被 SnakeYAML 直接序列化（登记文件
+     * 的写入通道就是这个序列化器）。
+     */
+    @Test
+    public void bootFailureReasonTruncationNeverSplitsSurrogatePair() throws Exception {
+        for (int pad = 0; pad < 2; pad++) {
+            writeConfig("RUNNING", null);
+            buildFixtureJar();
+            StringBuilder giant = new StringBuilder();
+            for (int i = 0; i < 600; i++) {
+                giant.appendCodePoint(0x20000); // CJK 扩展 B：增补平面，UTF-16 占一个代理对
+            }
+            final String giantMessage = giant.toString();
+            final String outerMessage = "外层包装(测试桩)" + (pad == 0 ? "" : "垫");
+            IntegrationManager manager = managerWithStub(new IntegrationBase() {
+                @Override public void onInit() { }
+                @Override public void onStart() {
+                    throw new RuntimeException(outerMessage, new IllegalStateException(giantMessage));
+                }
+                @Override public void onPause() { }
+            });
+
+            manager.loadIntegrations();
+
+            String reason = (String) readYmlNode().get("failureReason");
+            assertTrue("封顶上限不破(pad=" + pad + ", len=" + reason.length() + "): " + reason,
+                    reason.length() <= 500);
+            assertTrue("截断标注照旧在尾(pad=" + pad + "): " + reason,
+                    reason.endsWith("…(已截断)"));
+            assertFalse("切点不得落在代理对中间——孤立代理项是非法 UTF-16(pad=" + pad + ")",
+                    hasLoneSurrogate(reason));
+            assertEquals("UTF-8 往返无损(pad=" + pad + ")", reason,
+                    new String(reason.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+            new Yaml().dump(reason);
+            assertEquals("登记与状态接口同文(pad=" + pad + ")", reason,
+                    manager.getIntegrationStatus(COORDINATE).getMessage());
+        }
+    }
+
+    /**
+     * cause 链防环（IdentityHashMap 已访集）：不受信实现可能构造环——JDK 的 initCause
+     * 拒绝自指（Self-causation not permitted），但双节点环 A→B→A 可直接构造。防环缺失时
+     * 拼接沿环重复填满深度上限，登记原因混入重复垃圾层；断言环上每层消息至多拼接一次
+     * （该性质能区分有无防环——仅靠深度上限时环上各层会重复出现多次）。
+     */
+    @Test(timeout = 20000)
+    public void bootFailureReasonCycleGuardKeepsEachCauseLayerOnce() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        final RuntimeException cycleB = new RuntimeException("环B(测试桩)");
+        final RuntimeException cycleA = new RuntimeException("环A(测试桩)", cycleB);
+        cycleB.initCause(cycleA);
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new RuntimeException("外层包装(测试桩)", cycleA);
+            }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertEquals("环上 A 层只拼接一次: " + reason, 1, countOf(reason, "环A(测试桩)"));
+        assertEquals("环上 B 层只拼接一次: " + reason, 1, countOf(reason, "环B(测试桩)"));
+    }
+
+    /** 启用失败的超长根因同样封顶：封顶施于最终文本的约束在启用出口同等生效，登记与响应同文。 */
+    @Test
+    public void enableFailureReasonCapsLengthWithTruncationMarker() throws Exception {
+        writeConfig("STOPPED", "type=load; 上一轮启动失败(旧账)");
+        buildFixtureJar();
+        StringBuilder giant = new StringBuilder("超大根因:");
+        for (int i = 0; i < 2000; i++) {
+            giant.append('长');
+        }
+        final String giantMessage = giant.toString();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new RuntimeException("外层包装(测试桩)",
+                        new IllegalStateException(giantMessage));
+            }
+            @Override public void onPause() { }
+        });
+
+        IntegrationStatus response = manager.enableIntegration(COORDINATE);
+
+        assertEquals("重试失败保持失败态", IntegrationState.STOPPED, response.getState());
+        assertTrue("启用响应必须封顶(len=" + response.getMessage().length() + "): " + response.getMessage(),
+                response.getMessage().length() <= 500);
+        assertTrue("启用响应截断必须标注: " + response.getMessage(),
+                response.getMessage().endsWith("…(已截断)"));
+        assertEquals("登记与响应同因同文", (String) readYmlNode().get("failureReason"),
+                response.getMessage());
+    }
+
+    /** 文本是否含孤立代理项（高代理后无低代理、或裸低代理）——非法 UTF-16 序列。 */
+    private static boolean hasLoneSurrogate(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isHighSurrogate(text.charAt(i))) {
+                if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1))) {
+                    return true;
+                }
+                i++;
+            } else if (Character.isLowSurrogate(text.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 子串出现次数：防环用例据此断言环上每层消息至多拼接一次。 */
+    private static int countOf(String text, String needle) {
+        int count = 0;
+        for (int idx = text.indexOf(needle); idx >= 0; idx = text.indexOf(needle, idx + needle.length())) {
+            count++;
+        }
+        return count;
+    }
+
     // ==================== 看门狗超时边界（不回滚不迁移不翻态，状态面维持原值） ====================
 
     /**

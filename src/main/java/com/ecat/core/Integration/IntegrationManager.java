@@ -516,8 +516,15 @@ public class IntegrationManager {
         if (reason.length() <= FAILURE_REASON_MAX_LENGTH) {
             return reason;
         }
-        return reason.substring(0, FAILURE_REASON_MAX_LENGTH
-                - FAILURE_REASON_TRUNCATION_MARKER.length()) + FAILURE_REASON_TRUNCATION_MARKER;
+        int cut = FAILURE_REASON_MAX_LENGTH - FAILURE_REASON_TRUNCATION_MARKER.length();
+        // 截断按 UTF-16 单元切，切点可能落在增补平面字符（emoji、CJK 扩展 B）的代理对中间：
+        // 保留段末字符是高代理项时回退一个单元保住完整字符——孤立代理项是非法 UTF-16，
+        // SnakeYAML 写登记文件即抛 YAMLException 并逃出 loadIntegrations/enableIntegration，
+        // 坏异常不得拖死启动。上限远大于标注长度，回退一个单元不会把结果退成空串。
+        if (Character.isHighSurrogate(reason.charAt(cut - 1))) {
+            cut--;
+        }
+        return reason.substring(0, cut) + FAILURE_REASON_TRUNCATION_MARKER;
     }
 
     /**
