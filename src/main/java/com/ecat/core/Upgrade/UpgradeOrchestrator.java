@@ -61,8 +61,9 @@ import lombok.Value;
  * <p>不变量:①每步先写 state 再执行后验证再写下一 state;②下一步必查上一步标记,
  * 缺失/损坏/乱序→UpgradeStateException→保守回滚,不猜不补;③零队列=与现状零差异。
  * 台账写入权单认领:终态(含 ROLLED_BACK)一律由本类自记,委托方零落账;
- * LOADING_FAILED/PREREQ_FAILED 非真终态——台账保持 RUNNING+recordStep
- * (finish-once 守卫与保留期清理都以真终态为界,误用 finish 会把可重试计划钉死)。</p>
+ * LOADING_FAILED 非真终态——台账保持 RUNNING+recordStep(finish-once 守卫与保留期
+ * 清理都以真终态为界,误用 finish 会把可重试计划钉死);PREREQ_FAILED 不再驻留——
+ * B1 复验败即整队作废(CANCELLED 真终态,原因进台账与 state.yml),让人重新发起而非冻队等人工。</p>
  *
  * <p>回滚恢复源=本地快照(断网可用);rollback 为自动触发与人工入口的同一执行体。
  * 台账终态先行、state.yml 终态随后的落盘次序使任一崩溃点都可由下个 boot 幂等重放收敛
@@ -103,8 +104,9 @@ public class UpgradeOrchestrator {
     }
 
     /**
-     * 真终态集合(台账 finish 对齐;PREREQ_FAILED 不在内——态 3 非真终态,次 boot
-     * 重验续推,修订轮 7 收口「永不重验/静默出清/台账 RUNNING 永挂」三重不一致)
+     * 真终态集合(台账 finish 对齐;PREREQ_FAILED 不在内——B1 复验败即整队作废
+     * (CANCELLED 对齐台账 finish),态 3 只作崩溃窗/旧版驻留瞬态,次 boot 重验按
+     * 过/败分别续推或作废收敛,不再驻留冻结)
      */
     private static final Set<PlanState> TERMINAL_STATES = new HashSet<>(Arrays.asList(
             PlanState.COMPLETE, PlanState.ROLLED_BACK, PlanState.CANCELLED,
@@ -115,15 +117,15 @@ public class UpgradeOrchestrator {
             PlanState.COMPLETE, PlanState.ROLLED_BACK, PlanState.CANCELLED));
 
     /**
-     * 首败冻结五态(=设计 §3.2 不变量 3/11/13/14/16):队首命中即首败停队,
-     * 余队 PENDING 冻结显式上报;PREREQ_FAILED/LOADING_FAILED 对其自身保留
-     * 次 boot 重验/重试语义(冻结只冻余队)
+     * 首败冻结四态:队首命中即首败停队,余队 PENDING 冻结显式上报;LOADING_FAILED 对
+     * 队首自身保留次 boot 自动重试语义(冻结只冻余队)。PREREQ_FAILED 不在词表:
+     * B1 复验败=环境已变,整队作废(原因可见)而非冻结余队等人
      */
     private static final Set<PlanState> FREEZING_STATES = new HashSet<>(Arrays.asList(
-            PlanState.PREREQ_FAILED, PlanState.LOADING_FAILED, PlanState.ROLLED_BACK,
+            PlanState.LOADING_FAILED, PlanState.ROLLED_BACK,
             PlanState.ROLLBACK_FAILED, PlanState.FAILED));
 
-    /** 停队待人工态(冻结五态的真终态子集):作为队首即不再自动尝试 */
+    /** 停队待人工态(冻结四态的真终态子集):作为队首即不再自动尝试 */
     private static final Set<PlanState> HALTING_STATES = new HashSet<>(Arrays.asList(
             PlanState.FAILED, PlanState.ROLLBACK_FAILED));
 
@@ -206,10 +208,13 @@ public class UpgradeOrchestrator {
      * 处置会波及余队盘面(余队 CANCELLED),故出清后整队重扫并以 handled 集合排除
      * 已处置目录——撕裂文件二次处置会把已定终态翻坏。
      *
-     * <p>队首语义(修订轮 7,F3 生命周期收口):良性终态(COMPLETE/ROLLED_BACK/CANCELLED)
-     * 出清跳过;队首=首个非良性终态计划——PREREQ_FAILED/LOADING_FAILED 作为队首**重验/重试**
-     * (态 3 迁出/D24 自动重试,冻结只冻余队不冻队首自身);FAILED/ROLLBACK_FAILED 为队首=
-     * 停队待人工(不再自动尝试,最高级错误)。队首卡住=余队 PENDING 天然冻结(fail-closed)。</p>
+     * <p>队首语义:良性终态(COMPLETE/ROLLED_BACK/CANCELLED)出清跳过;队首=首个非良性
+     * 终态计划——LOADING_FAILED 作为队首自动重试(D24,冻结只冻余队不冻队首自身);
+     * PREREQ_FAILED(旧版驻留/崩溃窗瞬态)作为队首重验:过则续推,败则整队作废——前提
+     * 失败说明环境相对入队时已变(重复装/被手工装卸等),重验等不出修复,冻结余队也没有
+     * 人工出口,整队作废(每笔原因进台账与 state.yml)让用户看到后重新发起,比冻住余队
+     * 等人安全且可见;FAILED/ROLLBACK_FAILED 为队首=停队待人工(不再自动尝试,最高级
+     * 错误)。</p>
      */
     private void runQueue(Set<String> handledDirs) {
         if (!Files.isDirectory(queueRoot)) {
@@ -297,7 +302,7 @@ public class UpgradeOrchestrator {
             switch (plan.getState()) {
                 case PENDING:
                 case VERIFYING:
-                case PREREQ_FAILED:      // 态 3 迁出:人工修复后重启→B1 重验,过则续推
+                case PREREQ_FAILED:      // 崩溃窗/旧版驻留:次 boot B1 重验,过则续推,败则整队作废
                     runVerify(plan);
                     break;
                 case BACKING_UP:         // 崩溃重做:先清半快照(零系统变更,重做安全)
@@ -338,6 +343,12 @@ public class UpgradeOrchestrator {
             recordStepQuiet(plan.getPlanId(), "verify", StepState.FAILED, reason);
             plan.stateTransition(PlanState.PREREQ_FAILED);
             log.error("[升级编排] " + reason);
+            // 前提复验失败=环境相对入队时已变(重复装/被手工装卸等),重验等不出修复,冻结余队
+            // 也没有人工出口——整队作废(良性终态 CANCELLED),每笔原因进 state.yml 与台账,
+            // 用户看到后重新发起即可;零已提交变更,作废=纯簿记,不碰运行面
+            cancelPlan(plan, "前提复验失败，整队作废：" + String.join("; ", failures));
+            cancelRemainingPlans(plan.getPlanId(),
+                    "队首 " + plan.getPlanId() + " 前提复验失败，整队作废");
             return;
         }
         recordStepQuiet(plan.getPlanId(), "verify", StepState.DONE, null);
@@ -659,7 +670,7 @@ public class UpgradeOrchestrator {
             plan.stateTransition(PlanState.ROLLED_BACK);
             log.warn("[升级编排] ROLLED_BACK: " + planId + " —— 系统回到升级前(程序+数据),恢复需重启生效");
             if (cancelRest) {
-                cancelRemainingPlans(planId);
+                cancelRemainingPlans(planId, "整队回滚波及作废");
             }
             return RollbackOutcome.ROLLED_BACK;
         } catch (RuntimeException | IOException e) {
@@ -849,8 +860,8 @@ public class UpgradeOrchestrator {
             throw new IllegalArgumentException("回滚进行中,拒绝并发整队回滚: " + head.getPlanId());
         }
         log.info("[升级编排] 整队回退: 队首零已提交变更(" + head.getState() + "),整队作废");
-        cancelPlan(head);
-        cancelRemainingPlans(head.getPlanId());
+        cancelPlan(head, "整队回滚波及作废");
+        cancelRemainingPlans(head.getPlanId(), "整队回滚波及作废");
         return new RollbackReceipt(head.getPlanId(), ReceiptState.VOIDED);
     }
 
@@ -928,8 +939,11 @@ public class UpgradeOrchestrator {
 
     // ==================== 队列治理(余队/停队/损坏) ====================
 
-    /** 余队 PENDING→CANCELLED(留台账;排除计划自身);损坏计划跳过留待其自身保守路径 */
-    private void cancelRemainingPlans(String excludePlanId) {
+    /**
+     * 余队 PENDING→CANCELLED(留台账;排除计划自身);损坏计划跳过留待其自身保守路径。
+     * reason 进每笔余队的 state.yml error 与台账 cancel 步——作废必须可归因。
+     */
+    private void cancelRemainingPlans(String excludePlanId, String reason) {
         for (Path dir : listPlanDirs()) {
             String planId = dir.getFileName().toString();
             if (planId.equals(excludePlanId)) {
@@ -943,24 +957,30 @@ public class UpgradeOrchestrator {
                 continue;
             }
             if (plan.getState() == PlanState.PENDING) {
-                cancelPlan(plan);
+                cancelPlan(plan, reason);
             }
         }
     }
 
-    private void cancelPlan(QueuePlan plan) {
+    /**
+     * 单计划作废(零已提交变更段的纯簿记):台账 create-if-absent→cancel 步带原因→
+     * finish CANCELLED→state.yml error=原因+state=CANCELLED。原因必须进台账 cancel 步
+     * (REST status 投影=台账结构,升级页面结果详情靠它),只有 state.yml error 不够。
+     */
+    private void cancelPlan(QueuePlan plan, String reason) {
         String planId = plan.getPlanId();
         try {
             if (!ledgerStore.read(planId).isPresent()) {
                 ledgerStore.create(planId, PlanType.UPGRADE,
                         snapshotRoot.resolve(planId).toString(), coordinateTracksOf(plan), null);
             }
+            recordStepQuiet(planId, "cancel", StepState.FAILED, reason);
             finishIfRunningQuiet(planId, PlanResult.CANCELLED);
-            plan.recordError("整队回滚波及作废");
+            plan.recordError(reason);
             plan.stateTransition(PlanState.CANCELLED);
-            log.info("[升级编排] 余队作废(CANCELLED,留台账): " + planId);
+            log.info("[升级编排] 计划作废(CANCELLED,留台账): " + planId + " - " + reason);
         } catch (RuntimeException e) {
-            log.error("[升级编排] 余队作废失败(不影响回滚主结果): " + planId + " - " + e.getMessage());
+            log.error("[升级编排] 计划作废失败(主结果不变): " + planId + " - " + e.getMessage());
         }
     }
 
@@ -1034,9 +1054,8 @@ public class UpgradeOrchestrator {
             log.error("[升级编排] 首败停队(fail-closed): plan " + processed.getPlanId() + " 至 "
                     + processed.getState() + ",余 " + pendingCount + " 个 PENDING 计划冻结显式上报,"
                     + "不在回滚后基座上续推"
-                    + (processed.getState() == PlanState.PREREQ_FAILED
-                            || processed.getState() == PlanState.LOADING_FAILED
-                            ? "(队首自身保留次 boot 重验/重试语义)" : ""));
+                    + (processed.getState() == PlanState.LOADING_FAILED
+                            ? "(队首自身保留次 boot 自动重试语义)" : ""));
         } else if (processed.getState() == PlanState.COMPLETE && pendingCount > 0) {
             log.info("[升级编排] 队首完成,余 " + pendingCount + " 个 PENDING 计划下个 boot 续推");
         }

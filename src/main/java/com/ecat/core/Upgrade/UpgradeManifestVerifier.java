@@ -23,7 +23,7 @@ import java.util.regex.Pattern;
  * 升级清单本地复验门:四门全量复验,产出失败清单(不首错即断,一次报全)。
  *
  * <p>防御纵深定位:云端计划(或本地入队壳)在执行前于客户端复验——服务端缺陷
- * 不得变全舰队砖。boot 侧 B1(复验不过=PREREQ_FAILED)与在线侧入队前预验
+ * 不得变全舰队砖。boot 侧 B1(复验不过=整队作废,失败原文随台账可见)与在线侧入队前预验
  * 双消费方;纯读盘+纯计算,零写零网络。db 约定块复验门(T-5-6 规则 2~6)随
  * db: 块退役而退役——旧清单残留的 db_conventions 键由反序列化自然忽略,不再校验。</p>
  *
@@ -32,7 +32,7 @@ import java.util.regex.Pattern;
  * IllegalStateException(core 自身版本不可得)属装配缺陷而非 manifest 缺陷,
  * 上抛显形,不折叠成 manifest 失败掩盖环境灾难。</p>
  *
- * <p>复验失败分类码词汇表(B1 PREREQ_FAILED 原因与队列页面共用):
+ * <p>复验失败分类码词汇表(B1 复验失败原因与队列页面共用):
  * MANIFEST_MALFORMED(缺必填字段/产源值域外/sha256 词形非法)、
  * FILE_MISSING(文件不在本地仓预期路径)、SHA256_MISMATCH(在位但哈希不符)、
  * REQUIRES_CORE_UNSATISFIED(core 约束缺失/不可解析/不满足)、

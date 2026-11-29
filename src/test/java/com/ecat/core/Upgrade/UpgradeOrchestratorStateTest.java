@@ -9,7 +9,6 @@ import com.ecat.core.EcatCore;
 import com.ecat.core.Integration.IntegrationBase;
 import com.ecat.core.Integration.IntegrationManager;
 import com.ecat.core.Integration.IntegrationRegistry;
-import com.ecat.core.Upgrade.InstallationLedgerStore.Ledger;
 import com.ecat.core.Upgrade.QueuePlan.PlanState;
 import com.ecat.core.Utils.YamlAtomicFileWriter;
 import com.ecat.core.Version.CoreVersionsTestAccess;
@@ -37,7 +36,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
@@ -184,9 +182,9 @@ public class UpgradeOrchestratorStateTest {
 
     // ==================== T9 core 坐标守卫 ====================
 
-    /** manifest 目标=core 自身坐标 → PREREQ_FAILED,消息含发车纪律指引;零变更零提交 */
+    /** manifest 目标=core 自身坐标 → B1 败=整队作废(CANCELLED 良性终态),消息含发车纪律指引;零变更零提交 */
     @Test
-    public void coreCoordinate_prereqFailedWithDispatchGuidance() throws IOException {
+    public void coreCoordinate_b1Failure_voidedWithDispatchGuidance() throws IOException {
         JSONObject file = fixtureFileJson("ecat-core", ACTUAL_CORE, "x");
         JSONObject item = baseItem("com.ecat", "ecat-core", "9.9.9", ACTUAL_CORE);
         item.put("files", new ArrayList<>(Arrays.asList(file)));
@@ -194,17 +192,20 @@ public class UpgradeOrchestratorStateTest {
 
         orchestrator.runPreLoadPhase();
 
-        assertEquals(PlanState.PREREQ_FAILED, loadPlan("plan-core").getState());
+        assertEquals("B1 败=整队作废(良性终态,不停队)", PlanState.CANCELLED,
+                loadPlan("plan-core").getState());
         assertTrue("消息应含发车纪律指引: " + loadPlan("plan-core").getError(),
                 loadPlan("plan-core").getError().contains("发车"));
+        assertTrue("作废原因应标注前提复验失败",
+                loadPlan("plan-core").getError().contains("前提复验失败"));
         verify(managerMock, never()).updateIntegrationsConfig(any());
     }
 
     // ==================== T4 多任务串行+首败停队 ====================
 
-    /** 三 plan 入队,首 plan B1 败(sha256 不符)→ PREREQ_FAILED;后两个保持 PENDING 冻结 */
+    /** 三 plan 入队,首 plan B1 败(sha256 不符)→ 整队作废:三笔 CANCELLED,台账各笔 CANCELLED 留原因 */
     @Test
-    public void multiPlan_firstFailureStopsQueue_restStayPending() throws IOException {
+    public void multiPlan_headB1Failure_voidsWholeQueue() throws IOException {
         JSONObject item = baseItem("com.ecat", "app", "1.0.0", "2.0.0");
         JSONObject file = fixtureFileJson("app", "2.0.0", "deadbeef");   // 故意错 sha256
         item.put("files", new ArrayList<>(Arrays.asList(file)));
@@ -214,15 +215,17 @@ public class UpgradeOrchestratorStateTest {
 
         orchestrator.runPreLoadPhase();
 
-        assertEquals(PlanState.PREREQ_FAILED, loadPlan("plan-a").getState());
-        assertEquals("plan-b 保持 PENDING(首败停队)", PlanState.PENDING, loadPlan("plan-b").getState());
-        assertEquals("plan-c 保持 PENDING(首败停队)", PlanState.PENDING, loadPlan("plan-c").getState());
-        assertTrue("失败原因应含 sha256 不符", loadPlan("plan-a").getError().contains("sha256"));
-        // B0 拾取即建账:首败计划的台账在(verify 步 FAILED 记录),终态保持 RUNNING
-        Optional<Ledger> ledger = ledgerStore.read("plan-a");
-        assertTrue("B0 拾取即建账(接缝钉死)", ledger.isPresent());
-        assertEquals("PREREQ_FAILED 非真终态,台账保持 RUNNING",
-                InstallationLedgerStore.PlanResult.RUNNING, ledger.get().getResult());
+        assertEquals("队首作废(良性终态,不停队)", PlanState.CANCELLED, loadPlan("plan-a").getState());
+        assertEquals("余队随整队作废", PlanState.CANCELLED, loadPlan("plan-b").getState());
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-c").getState());
+        assertTrue("队首 error 含 sha256 原文", loadPlan("plan-a").getError().contains("sha256"));
+        // 作废留台账:整队三笔各留 CANCELLED 终态(升级页面可见,不再是 RUNNING 永挂)
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-a").get().getResult());
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-b").get().getResult());
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-c").get().getResult());
     }
 
     // ==================== T1 崩溃注入(逐矩阵行重建重放) ====================
@@ -651,7 +654,7 @@ public class UpgradeOrchestratorStateTest {
                 PlanState.LOADING, loadPlan("plan-a").getState());
     }
 
-    /** 零验 ≠ 零版本门:files=[] 但 requires_core 缺失仍按 fail-closed 显形拒绝 */
+    /** 零验 ≠ 零版本门:files=[] 但 requires_core 缺失仍按 fail-closed 显形拒绝(B1 败=整队作废) */
     @Test
     public void zeroVerifyForm_stillEnforcesRequiresCoreGate() throws IOException {
         JSONObject item = baseItem("com.ecat", "app", "1.0.0", "2.0.0");
@@ -660,29 +663,89 @@ public class UpgradeOrchestratorStateTest {
 
         rebuildOrchestrator().runPreLoadPhase();
 
-        assertEquals("requires_core 复验不属 jar 复验面,缺失仍拒", PlanState.PREREQ_FAILED,
-                loadPlan("plan-a").getState());
+        assertEquals("requires_core 复验不属 jar 复验面,缺失仍拒(B1 败=整队作废)",
+                PlanState.CANCELLED, loadPlan("plan-a").getState());
         assertTrue(loadPlan("plan-a").getError().contains("requires_core"));
     }
 
-    /** 态 3 生命周期收口:次 boot 重验(坏盘面复验复败且余队冻结;环境修复后续推解冻) */
+    /**
+     * B1 复验败=记错+整队作废+原因可见:前提失败说明环境相对入队时已变,整队作废让用户
+     * 重新发起,不冻队列——队首良性终态(非 FAILED 不停队),次 boot 全队终态零处理,
+     * 新入队计划被正常消费(解堵证据)。
+     */
     @Test
-    public void prereqFailed_retriedNextBoot_environmentFixedContinuesAndUnfreezes() throws Exception {
+    public void headB1Failure_voidsQueueWithReasons_nextBootUnblocked() throws IOException {
+        JSONObject item = baseItem("com.ecat", "app", "1.0.0", "2.0.0");
+        JSONObject file = fixtureFileJson("app", "2.0.0", "deadbeef");   // 故意错 sha256=B1 必败
+        item.put("files", new ArrayList<>(Arrays.asList(file)));
+        enqueuePlan("plan-a", "2026-10-01T08:30:00Z", item);
+        enqueuePlan("plan-b", "2026-10-01T08:31:00Z", validUpgradeItem());
+        enqueuePlan("plan-c", "2026-10-01T08:32:00Z", validUpgradeItem());
+
+        orchestrator.runPreLoadPhase();                   // boot1:队首 B1 败→整队作废
+
+        assertEquals("队首=良性终态 CANCELLED(非 FAILED,不停队挡新计划)",
+                PlanState.CANCELLED, loadPlan("plan-a").getState());
+        assertTrue("队首 error 含 B1 原文: " + loadPlan("plan-a").getError(),
+                loadPlan("plan-a").getError().contains("sha256"));
+        assertTrue("队首 error 标注整队作废",
+                loadPlan("plan-a").getError().contains("前提复验失败，整队作废"));
+        assertEquals("余队 plan-b 作废", PlanState.CANCELLED, loadPlan("plan-b").getState());
+        assertTrue("余队 error 点名队首: " + loadPlan("plan-b").getError(),
+                loadPlan("plan-b").getError().contains("队首 plan-a 前提复验失败，整队作废"));
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-c").getState());
+        assertTrue(loadPlan("plan-c").getError().contains("队首 plan-a 前提复验失败，整队作废"));
+        // 台账三笔:CANCELLED 终态 + cancel 步带原因(升级页面结果详情的权威载体)
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-a").get().getResult());
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-b").get().getResult());
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-c").get().getResult());
+        assertTrue("队首台账 cancel 步带 B1 原文",
+                stepOfLedger("plan-a", "cancel").getError().contains("sha256"));
+        assertTrue("余队台账 cancel 步点名队首",
+                stepOfLedger("plan-b", "cancel").getError().contains("队首 plan-a 前提复验失败"));
+
+        rebuildOrchestrator().runPreLoadPhase();          // boot2:全队已终态=零处理
+        assertEquals("次 boot 不翻已定终态", PlanState.CANCELLED, loadPlan("plan-a").getState());
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-b").getState());
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-c").getState());
+
+        enqueuePlan("plan-d", "2026-10-01T08:40:00Z", validUpgradeItem());   // 用户重新发起
+        rebuildOrchestrator().runPreLoadPhase();          // boot3:新计划被正常消费
+        assertEquals("新计划不被作废队首挡住(解堵证据)", PlanState.LOADING, loadPlan("plan-d").getState());
+    }
+
+    /** 态 3 残留(旧版驻留/崩溃窗瞬态):次 boot 队首重验仍坏 → 整队作废,原因可见(不再跨 boot 冻结) */
+    @Test
+    public void prereqFailedResidue_rereverifyStillBroken_voidsWholeQueue() throws Exception {
         JSONObject broken = baseItem("com.ecat", "app", "1.0.0", "2.0.0");
         JSONObject badFile = fixtureFileJson("app", "2.0.0", "deadbeef");
         broken.put("files", new ArrayList<>(Arrays.asList(badFile)));
         enqueuePlan("plan-a", "2026-10-01T08:30:00Z", broken);
         enqueuePlan("plan-b", "2026-10-01T08:31:00Z", validUpgradeItem());
+        rewriteState("plan-a", PlanState.PREREQ_FAILED);   // 旧版驻留形态(新代码不再产生)
 
-        rebuildOrchestrator().runPreLoadPhase();          // boot1:首败 PREREQ_FAILED
-        assertEquals(PlanState.PREREQ_FAILED, loadPlan("plan-a").getState());
-        assertEquals(PlanState.PENDING, loadPlan("plan-b").getState());
+        rebuildOrchestrator().runPreLoadPhase();
 
-        rebuildOrchestrator().runPreLoadPhase();          // boot2:态 3 队首重验(仍坏)
-        assertEquals("次 boot 队首重验(非静默出清)", PlanState.PREREQ_FAILED,
-                loadPlan("plan-a").getState());
-        assertEquals("余队冻结不续推", PlanState.PENDING, loadPlan("plan-b").getState());
+        assertEquals("残留态重验仍坏=整队作废", PlanState.CANCELLED, loadPlan("plan-a").getState());
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-b").getState());
+        assertTrue("作废原因含前提复验失败: " + loadPlan("plan-a").getError(),
+                loadPlan("plan-a").getError().contains("前提复验失败"));
+        assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-a").get().getResult());
+    }
 
+    /** 态 3 残留且环境已修复(写侧重铸 manifest):次 boot 重验过→续推,余队随队首推进(重验过不作废) */
+    @Test
+    public void prereqFailedResidue_envFixed_rereverifyPasses_continuesAndUnfreezes() throws Exception {
+        JSONObject broken = baseItem("com.ecat", "app", "1.0.0", "2.0.0");
+        JSONObject badFile = fixtureFileJson("app", "2.0.0", "deadbeef");
+        broken.put("files", new ArrayList<>(Arrays.asList(badFile)));
+        enqueuePlan("plan-a", "2026-10-01T08:30:00Z", broken);
+        enqueuePlan("plan-b", "2026-10-01T08:31:00Z", validUpgradeItem());
+        rewriteState("plan-a", PlanState.PREREQ_FAILED);   // 旧版驻留形态
         // 环境修复=写侧重铸 manifest(正确 sha256)
         JSONObject fixed = baseItem("com.ecat", "app", "1.0.0", "2.0.0");
         JSONObject goodFile = fixtureFileJson("app", "2.0.0", fixtureJar("app", "2.0.0", "*"));
@@ -696,14 +759,14 @@ public class UpgradeOrchestratorStateTest {
                     put("items", new ArrayList<>(Arrays.asList(fixed)));
                 }}).toJSONString().getBytes(StandardCharsets.UTF_8));
 
-        UpgradeOrchestrator boot3 = rebuildOrchestrator();
-        boot3.runPreLoadPhase();                          // boot3:重验过→续推
-        assertEquals("环境修复后重验过续推", PlanState.LOADING, loadPlan("plan-a").getState());
+        UpgradeOrchestrator boot1 = rebuildOrchestrator();
+        boot1.runPreLoadPhase();                          // 重验过→续推
+        assertEquals("环境修复后重验过续推(不作废)", PlanState.LOADING, loadPlan("plan-a").getState());
         loadedCoordinate(COORD);
-        boot3.runPostLoadPhase();
+        boot1.runPostLoadPhase();
         assertEquals(PlanState.COMPLETE, loadPlan("plan-a").getState());
 
-        rebuildOrchestrator().runPreLoadPhase();          // boot4:队首解冻,余队续推
+        rebuildOrchestrator().runPreLoadPhase();          // 队首完成后余队获得推进
         assertEquals("队首完成后余队获得推进", PlanState.LOADING, loadPlan("plan-b").getState());
     }
 
