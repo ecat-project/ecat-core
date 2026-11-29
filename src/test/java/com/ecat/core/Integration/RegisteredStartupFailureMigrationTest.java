@@ -131,6 +131,112 @@ public class RegisteredStartupFailureMigrationTest {
                 status.getMessage().contains("onStart 失败"));
     }
 
+    // ==================== 失败账可读：空消息异常带抛出点（先红：reason=null、根因里的 NPE 整层消失） ====================
+
+    /**
+     * onInit 抛空消息 NPE（2026-11-29 全新安装实测 zkteco 形态：账上只有 reason=null）：
+     * 账上须写明 (无消息) 并带抛出点，读账即知去哪个文件哪一行看。
+     */
+    @Test
+    public void bootOnInitNullPointer_failureReasonNamesMissingMessageAndThrowOrigin() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() {
+                throw new NullPointerException();
+            }
+            @Override public void onStart() { }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertNotNull("失败原因必须落账", reason);
+        assertTrue(reason, reason.startsWith(
+                "type=load; exception=java.lang.NullPointerException, reason=(无消息), at "));
+        assertTrue("抛出点须落在桩的 onInit: " + reason,
+                reason.contains(".onInit(RegisteredStartupFailureMigrationTest.java:"));
+        assertFalse("空消息不得再写成 null: " + reason, reason.contains("reason=null"));
+    }
+
+    /**
+     * onStart 失败被看门狗包一层「onStart 失败: 坐标」，根因里的空消息 NPE 过去整层被链跳过——
+     * 账上看不见 NPE。现在每一层根因都带抛出点留在链上。
+     */
+    @Test
+    public void bootOnStartFailure_nullMessageRootCauseStaysInChainWithOrigin() throws Exception {
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() { }
+            @Override public void onStart() {
+                throw new IllegalStateException("嵌套应用启动失败", new NullPointerException());
+            }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertNotNull("失败原因必须落账", reason);
+        assertTrue(reason, reason.contains("onStart 失败"));
+        assertTrue("根因里的空消息 NPE 须带抛出点留在链上: " + reason,
+                reason.contains(" ← IllegalStateException: 嵌套应用启动失败")
+                        && reason.contains(" ← NullPointerException: (无消息) at "));
+        assertFalse("任何层不得写出「: null」尾巴: " + reason, reason.contains(": null"));
+    }
+
+    /** 超长消息（HTTP 库把整页响应塞进 message）：消息封顶后其后的根因仍可达，整账不超 500 字。 */
+    @Test
+    public void bootOnInitLongMessage_cappedSoRootCauseStaysReachable() throws Exception {
+        StringBuilder huge = new StringBuilder();
+        for (int i = 0; i < 300; i++) {
+            huge.append("<html><body>upstream error</body></html>");
+        }
+        writeConfig("RUNNING", null);
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() {
+                throw new IllegalStateException(huge.toString(),
+                        new IllegalStateException("根因在超长消息之后(测试桩)"));
+            }
+            @Override public void onStart() { }
+            @Override public void onPause() { }
+        });
+
+        manager.loadIntegrations();
+
+        String reason = (String) readYmlNode().get("failureReason");
+        assertNotNull(reason);
+        assertTrue("整账必须封顶: " + reason.length(), reason.length() <= 500);
+        assertTrue("消息封顶须带截断标记: " + reason, reason.contains("…(已截断)"));
+        assertTrue("超长消息之后的根因必须仍可达: " + reason,
+                reason.contains(" ← IllegalStateException: 根因在超长消息之后(测试桩)"));
+    }
+
+    /** 启用重试撞空消息 NPE：账上不再是「启用失败: null」，与开机路径同一消息字段写法。 */
+    @Test
+    public void enableRetryOnNullPointer_failureReasonNamesMissingMessageAndThrowOrigin() throws Exception {
+        writeConfig("STOPPED", "type=load; 旧账");
+        buildFixtureJar();
+        IntegrationManager manager = managerWithStub(new IntegrationBase() {
+            @Override public void onInit() {
+                throw new NullPointerException();
+            }
+            @Override public void onStart() { }
+            @Override public void onPause() { }
+        });
+
+        IntegrationStatus status = manager.enableIntegration(COORDINATE);
+
+        assertEquals(IntegrationState.STOPPED, status.getState());
+        String reason = (String) readYmlNode().get("failureReason");
+        assertTrue(reason, reason.startsWith("启用失败: (无消息), at "));
+        assertTrue("抛出点须落在桩的 onInit: " + reason,
+                reason.contains(".onInit(RegisteredStartupFailureMigrationTest.java:"));
+    }
+
     // ==================== 产品启用路径重试（先红：成功后残留陈旧 failureReason） ====================
 
     /**
@@ -464,15 +570,15 @@ public class RegisteredStartupFailureMigrationTest {
         assertFalse("不拼「: null」尾巴: " + reason, reason.contains("null"));
     }
 
-    /** 消息为空的 cause 层整层跳过：根因在其后的层仍须到达，不得出现空分隔或 null 尾巴。 */
+    /** 消息为空的 cause 层写「(无消息) at 抛出点」留痕，且不得挡住它后面的根因、不得出现空分隔或 null 尾巴。 */
     @Test
-    public void bootFailureReasonSkipsBlankCauseLayers() throws Exception {
+    public void bootFailureReasonRendersBlankCauseLayerWithoutBlockingDeeperRootCause() throws Exception {
         writeConfig("RUNNING", null);
         buildFixtureJar();
         IntegrationManager manager = managerWithStub(new IntegrationBase() {
             @Override public void onInit() { }
             @Override public void onStart() {
-                // 中间层无消息（无参构造的常见形态）：整层跳过，不能挡住它后面的根因
+                // 中间层无消息（无参构造的常见形态）：留痕但不挡住它后面的根因
                 RuntimeException blankMid = new RuntimeException((String) null,
                         new IllegalStateException("根因在空消息层之后(测试桩)"));
                 throw new RuntimeException("外层包装(测试桩)", blankMid);
@@ -485,7 +591,9 @@ public class RegisteredStartupFailureMigrationTest {
         String reason = (String) readYmlNode().get("failureReason");
         assertTrue("空消息层之后的根因必须仍可达: " + reason,
                 reason.contains("根因在空消息层之后(测试桩)"));
-        assertFalse("空消息层整层跳过，不拼「: null」: " + reason, reason.contains("null"));
+        assertTrue("空消息层须留痕并带抛出点: " + reason,
+                reason.contains(" ← RuntimeException: (无消息) at "));
+        assertFalse("不拼「: null」尾巴: " + reason, reason.contains("null"));
         assertFalse("不得出现空分隔: " + reason, reason.contains("← ←"));
     }
 

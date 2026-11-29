@@ -474,10 +474,12 @@ public class IntegrationManager {
      * 端口占用、设备不可达）根因只在 cause 链里，只取最外层消息时读者看到的是
      * 「onStart 失败: <坐标>」，排障仍须翻日志——把各层根因按「外层在前、根因在后」
      * 接在既有前缀形态之后（前缀语义不变，对既有读 failureReason 的调用方零影响）。
+     * 消息为空的层（典型 NullPointerException）过去整层跳过，链里的 NPE 在账上彻底消失——现在写
+     * 「类名: (无消息) at 抛出点」，不拼「: null」尾巴。抛出点只给空消息层：一处约 90 字
+     * （全限定类名+文件），每层都带会把最深层根因挤出整账 500 字封顶，而有消息的层消息本身就是定位信息。
      *
      * <p>防御边界（坏异常不得拖死启动）：cause 链从 failure 的 cause 起最多向下 8 层；
-     * IdentityHashMap 防环（cause 链理论无环，但不受信实现可能自环）；消息为空的层整层
-     * 跳过，不拼出「: null」尾巴。只走异常对象，不解析日志文本。
+     * IdentityHashMap 防环（cause 链理论无环，但不受信实现可能自环）。只走异常对象，不解析日志文本。
      */
     private static final int ROOT_CAUSE_MAX_DEPTH = 8;
     private static final String ROOT_CAUSE_SEPARATOR = " ← ";
@@ -491,16 +493,61 @@ public class IntegrationManager {
         while (layer != null && !visited.contains(layer) && depth < ROOT_CAUSE_MAX_DEPTH) {
             visited.add(layer);
             String message = layer.getMessage();
-            if (message != null && !message.trim().isEmpty()) {
-                text.append(ROOT_CAUSE_SEPARATOR)
-                        .append(layer.getClass().getSimpleName())
-                        .append(": ")
-                        .append(message);
-            }
+            text.append(ROOT_CAUSE_SEPARATOR)
+                    .append(layer.getClass().getSimpleName())
+                    .append(": ")
+                    .append(message != null && !message.trim().isEmpty()
+                            ? message
+                            : "(无消息) at " + throwOrigin(layer));
             layer = layer.getCause();
             depth++;
         }
         return text.toString();
+    }
+
+    /**
+     * 失败账里「异常自身」的描述，形态 {@code exception=<类名>, reason=<消息>}（有消息时与既有格式
+     * 逐字一致）。消息字段见 {@link #describeReason}。
+     */
+    static String describeException(Throwable failure) {
+        return "exception=" + failure.getClass().getName() + ", reason=" + describeReason(failure);
+    }
+
+    /**
+     * 失败账里的消息字段，开机装载与启用重试两条路径共用：有消息原样；消息为空（null 或全空白）
+     * 写 {@code (无消息), at <抛出点>}——典型是 NullPointerException（Java 8 无 helpful message），
+     * 只写 reason=null 读账的人无从下手（依赖宿主缺席的集成账面只剩一个 NPE）；
+     * 抛出点取异常自身栈顶帧（哪个类哪一行抛的），是登记文件里唯一能定位到代码的信息。
+     *
+     * <p>消息先封顶 {@value #EXCEPTION_MESSAGE_MAX_LENGTH}：整账封顶施于最终文本，HTTP 库把整页
+     * 响应塞进 message 时其后的根因链会被整账封顶截掉——根因恰恰比消息开头值钱。
+     */
+    private static final int EXCEPTION_MESSAGE_MAX_LENGTH = 300;
+
+    private static String describeReason(Throwable failure) {
+        String message = failure.getMessage();
+        if (message == null || message.trim().isEmpty()) {
+            return "(无消息), at " + throwOrigin(failure);
+        }
+        return message.length() > EXCEPTION_MESSAGE_MAX_LENGTH
+                ? capText(message, EXCEPTION_MESSAGE_MAX_LENGTH)
+                : message;
+    }
+
+    /**
+     * 异常自身栈顶帧 = 抛出点；无栈时写 unknown，不省略字段（账的格式稳定，读账方按字段取）。
+     * 动态生成类（代理等）的帧没有源文件名，写「未知源文件」而不是拼出 {@code (null:-1)}。
+     */
+    private static String throwOrigin(Throwable failure) {
+        StackTraceElement[] stack = failure.getStackTrace();
+        if (stack.length == 0) {
+            return "unknown";
+        }
+        StackTraceElement top = stack[0];
+        String source = top.getFileName() != null
+                ? top.getFileName() + ":" + top.getLineNumber()
+                : "未知源文件";
+        return top.getClassName() + "." + top.getMethodName() + "(" + source + ")";
     }
 
     /**
@@ -513,18 +560,23 @@ public class IntegrationManager {
     private static final String FAILURE_REASON_TRUNCATION_MARKER = "…(已截断)";
 
     private static String capFailureReason(String reason) {
-        if (reason.length() <= FAILURE_REASON_MAX_LENGTH) {
-            return reason;
+        return capText(reason, FAILURE_REASON_MAX_LENGTH);
+    }
+
+    /** 按上限截断并带截断标记，不足上限原样返回；异常消息封顶与整账封顶共用同一切法。 */
+    private static String capText(String text, int maxLength) {
+        if (text.length() <= maxLength) {
+            return text;
         }
-        int cut = FAILURE_REASON_MAX_LENGTH - FAILURE_REASON_TRUNCATION_MARKER.length();
+        int cut = maxLength - FAILURE_REASON_TRUNCATION_MARKER.length();
         // 截断按 UTF-16 单元切，切点可能落在增补平面字符（emoji、CJK 扩展 B）的代理对中间：
         // 保留段末字符是高代理项时回退一个单元保住完整字符——孤立代理项是非法 UTF-16，
         // SnakeYAML 写登记文件即抛 YAMLException 并逃出 loadIntegrations/enableIntegration，
         // 坏异常不得拖死启动。上限远大于标注长度，回退一个单元不会把结果退成空串。
-        if (Character.isHighSurrogate(reason.charAt(cut - 1))) {
+        if (Character.isHighSurrogate(text.charAt(cut - 1))) {
             cut--;
         }
-        return reason.substring(0, cut) + FAILURE_REASON_TRUNCATION_MARKER;
+        return text.substring(0, cut) + FAILURE_REASON_TRUNCATION_MARKER;
     }
 
     /**
@@ -983,8 +1035,7 @@ public class IntegrationManager {
                         // 失败明细带根因链：onStart 失败的根因（库连不上等）在 cause 链里，
                         // 只取最外层消息时登记与状态接口读到的等于「某件启动失败」
                         tracker.recordFailure(info.getCoordinate(), StartupLoadTracker.STAGE_LOAD,
-                                appendRootCauseChain("exception=" + e.getClass().getName()
-                                        + ", reason=" + e.getMessage(), e));
+                                appendRootCauseChain(describeException(e), e));
                         log.error("集成 " + info.getArtifactId() + " 加载失败: " + e.getMessage(), e);
                         // 与 enable 路径既有回滚对齐：loadSingleIntegration 先 register 后
                         // onInit/onStart，失败即清半加载残留（实例+flow），registry 缺席才是
@@ -1693,7 +1744,7 @@ public class IntegrationManager {
                     return IntegrationStatus.builder()
                         .coordinate(coordinate)
                         .state(IntegrationState.STOPPED)
-                        .message("热加载失败: " + e.getMessage())
+                        .message("热加载失败: " + describeReason(e))
                         .dependencies(dependencies)
                         .dependents(new ArrayList<>())
                         .version(version)
@@ -1923,7 +1974,7 @@ public class IntegrationManager {
                 // 状态面读到的是本次启用失败原因，不是上一轮启动/启用的旧账；与响应 message 同因同文；
                 // 带根因链——启用重试失败的根因（库连不上等）在 cause 链里
                 String enableFailureReason = capFailureReason(
-                        appendRootCauseChain("启用失败: " + e.getMessage(), e));
+                        appendRootCauseChain("启用失败: " + describeReason(e), e));
                 integrationConfig.put("state", IntegrationState.STOPPED.name());
                 integrationConfig.put("failureReason", enableFailureReason);
                 integrationConfig.put("update", new Date().toString());
