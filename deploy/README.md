@@ -3,6 +3,19 @@
 ECAT 三种部署形态的 JVM 配方、启动脚本与 Win2003 32 位服务化方案。
 数字依据：部署形态资源评估（workspace `arch-review-20260815/16-deployment-profiles-and-win2003-32bit.md`，含修订四内存预算——2026-08-16 用户拍板：部署形态 = Edge+ADM 采集单机 2.5GB 方案）。
 
+## 0 · 运行环境要求：UTF-8 locale（启动守护强制）
+
+Java 把文件路径转成字节用的编码由进程 locale 在 JVM 启动时定死（`sun.jnu.encoding`）。非 UTF-8 时任何含中文等非 ASCII 字符的文件路径——安装目录、数据目录、用户上传的文件名——都会在运行期抛 `InvalidPathException`，代码无法规避（`-Dsun.jnu.encoding=UTF-8` 只救 java.nio 一半，`java.io.File` 的原生调用仍按真实 locale 编码）。Linux 容器默认 POSIX locale 即 ASCII，是最常见的踩坑点；Windows 不受影响（文件 API 走 UTF-16）。
+
+因此 core 启动第一句跑启动前置检查（`com.ecat.core.Startup.StartupPreflight`，检查项在其中登记，后续新增环境要求只加检查不改 main）：路径编码非 UTF-8 **拒绝启动**，stderr 打印全部不合格项、各自的实际值与修法，**退出码 3**（专指运行环境不合格，与业务启动失败区分）。
+
+| 部署方式 | 怎么保证 UTF-8 |
+|---|---|
+| 容器 | Dockerfile `ENV LANG=C.UTF-8`，或 `docker run -e LANG=C.UTF-8`（compose 里 `environment: LANG=C.UTF-8`）。不要依赖基础镜像"恰好"带了 LANG |
+| systemd | 单元文件加 `Environment=LANG=C.UTF-8`；systemd 不读 `~/.bashrc`/`/etc/profile`，用户终端是 UTF-8 不代表服务是 |
+| 裸 shell / 边缘脚本 | `export LANG=C.UTF-8`（本目录 `start-edge*.sh` 启动前确认；`locale` 命令可查当前值） |
+| Windows | 无需处理 |
+
 ## 1 · 形态矩阵
 
 | | Edge（纯采集） | Edge+ADM 采集单机 | Full（全量） |

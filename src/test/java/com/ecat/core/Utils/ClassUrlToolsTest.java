@@ -16,6 +16,8 @@
 
 package com.ecat.core.Utils;
 
+import com.ecat.core.Startup.JvmPathEncodingCheck;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.File;
@@ -47,6 +49,9 @@ public class ClassUrlToolsTest {
 
     @Test
     public void plusChineseAndSpaceInJarPathAllSurvive() throws Exception {
+        // 契约前提：JVM 路径编码 UTF-8（部署前提，core 启动守护同样强制）；core 启动前置检查同样强制此前提；POSIX locale 下连路径都构造不出来，跳过而非报错
+        Assume.assumeTrue("含中文路径的契约依赖 JVM 路径编码 UTF-8，当前 sun.jnu.encoding="
+                + System.getProperty("sun.jnu.encoding"), JvmPathEncodingCheck.isPathEncodingUtf8());
         // 真实磁盘路径同时含 中文 + 加号 + 空格
         Path dir = Files.createTempDirectory("classurl-plus-test");
         Path jarDir = dir.resolve("我的+目录 app");
@@ -104,6 +109,8 @@ public class ClassUrlToolsTest {
 
     @Test
     public void physicalCodeSourcePathResolvesCanonicalJarUrl() throws Exception {
+        Assume.assumeTrue("含中文路径的契约依赖 JVM 路径编码 UTF-8，当前 sun.jnu.encoding="
+                + System.getProperty("sun.jnu.encoding"), JvmPathEncodingCheck.isPathEncodingUtf8());
         Path dir = Files.createTempDirectory("classurl-jar-source");
         File jar = dir.resolve("中文 + 目录").resolve("fixture.jar").toFile();
         Files.createDirectories(jar.getParentFile().toPath());

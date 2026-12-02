@@ -39,6 +39,8 @@ import com.ecat.core.Task.TaskManager;
 import com.ecat.core.Upgrade.UpgradeOrchestrator;
 import com.ecat.core.Utils.Log;
 import com.ecat.core.Utils.LogFactory;
+import com.ecat.core.Startup.StartupEnvironmentException;
+import com.ecat.core.Startup.StartupPreflight;
 import com.ecat.core.Utils.platform.PlatformInfo;
 import com.ecat.core.Version.CoreVersions;
 
@@ -254,6 +256,14 @@ public class EcatCore {
     }
 
     public static void main(String[] args) {
+        // 启动前置检查放第一句（后面每一步都可能碰文件路径）：运行环境不合格拒绝启动，退出码 3。
+        // 检查项在 StartupPreflight 登记，main 只负责"不合格就退出"。日志尚未初始化，报告直接写 stderr。
+        try {
+            StartupPreflight.run();
+        } catch (StartupEnvironmentException e) {
+            System.err.println(e.getMessage());
+            System.exit(3);
+        }
         configureDevelopmentVersionSource(args);
 
         // 这里可以添加一些初始化逻辑
