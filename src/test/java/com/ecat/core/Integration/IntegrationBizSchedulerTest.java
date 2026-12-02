@@ -23,6 +23,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
@@ -145,11 +146,17 @@ public class IntegrationBizSchedulerTest {
             int executions = 2;
             CountDownLatch done = new CountDownLatch(executions);
             Queue<String> traceIds = new ConcurrentLinkedQueue<>();
+            AtomicInteger recorded = new AtomicInteger();
             AtomicReference<String> ctxSeen = new AtomicReference<>();
             ScheduledFuture<?> future = integration.getBizScheduler()
                 .scheduleAtFixedRate(() -> {
                     ctxSeen.compareAndSet(null, MDC.get("bizTestCtx"));
-                    traceIds.add(TraceContext.getTraceId());
+                    // 只记前 executions 次：cancel 是事后动作，第 N 次 countDown 到 cancel 生效之间
+                    // 任务可能再跑一轮（测试线程被卡顿超过一个周期即发生），多出的执行不属于被断言
+                    // 的样本，不得记入；countDown 对已归零的 latch 是空操作，无需拦。
+                    if (recorded.incrementAndGet() <= executions) {
+                        traceIds.add(TraceContext.getTraceId());
+                    }
                     done.countDown();
                 }, 0, 10, TimeUnit.MILLISECONDS);
             try {
@@ -160,7 +167,7 @@ public class IntegrationBizSchedulerTest {
             }
 
             assertEquals("提交时 MDC 上下文须传播到任务线程", "coord:test", ctxSeen.get());
-            assertEquals(executions, traceIds.size());
+            assertEquals("前 " + executions + " 次执行各须记一个 traceId", executions, traceIds.size());
             String first = traceIds.poll();
             String second = traceIds.poll();
             assertNotNull("任务线程须有 traceId（TraceContext 包装）", first);

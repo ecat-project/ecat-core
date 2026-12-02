@@ -59,10 +59,11 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStreamWriter;
-import java.io.FileWriter;
+import java.io.Writer;
 import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -2643,7 +2644,8 @@ public class IntegrationManager {
         // move 降级路径更是显式 DeleteFile+rename，目标路径存在瞬时不出现/不可开的窗口。旧实现把窗口内
         // 的「文件缺席/open 失败」当作「无配置」：返回空 map（读者静默撕裂）、建空文件（另一读者解析到
         // 空配置；且 createNewFile 命中窗口后 FileWriter 以截断模式打开写方刚替换完成的完整文件，
-        // 把整份配置抹成 integrations:{}——写方后续基于空快照写回，键永久丢失）。
+        // 把整份配置抹成 integrations:{}——写方后续基于空快照写回，键永久丢失。现行建空文件改用
+        // Files.newBufferedWriter（显式 UTF-8），默认同为 CREATE+TRUNCATE_EXISTING，此窗口治理仍必要）。
         // 治理：缺席/不可开先与写方在 configFileSync 汇合再复检（见 existsWithNoWriterInFlight），
         // 窗口过境后重读；只有「无在飞写方且文件确不存在」（首启）才建空文件返回空 map。
         File configFile = new File(INTEGRATIONS_CONFIG_PATH);
@@ -3052,7 +3054,8 @@ public class IntegrationManager {
             }
             
             if (file.createNewFile()) {
-                try (FileWriter writer = new FileWriter(file)) {
+                // 显式 UTF-8：new FileWriter() 走平台默认 charset，中文 Windows（JDK<18）会把骨架写成 GBK 字节
+                try (Writer writer = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8)) {
                      DumperOptions options = new DumperOptions();
                     options.setDefaultFlowStyle(DumperOptions.FlowStyle.BLOCK); // 关键配置
                     
