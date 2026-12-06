@@ -130,6 +130,63 @@ java -jar target/ecat-core-1.0.0.jar
 
 ---
 
+## 进程守护与自升级（4.1.0）
+
+### 两种运行形态
+
+| 形态 | 启动命令 | 守护 |
+|------|---------|------|
+| 纯 core | `java -jar ecat-core.jar` | 无，与 4.1.0 之前一字不差 |
+| supervisor（守护） | `java -jar ecat-core.jar --supervisor` | 有，一个约 16MB 的 supervisor JVM 拉起并看护 core JVM |
+
+jar 是同一个，`--supervisor` 参数决定形态。守护形态下 supervisor 负责：core 崩溃自动重起（退避 1s/5s/15s）、卡死强杀（心跳每 10 秒一行，60 秒没到判卡死）、连续失败三振后停下来等人工（不会无限重启）。
+
+### 怎么以守护形态启动
+
+守护逻辑不依赖任何服务管理器，三种壳的模板都在 `deploy/` 目录：
+
+| 环境 | 壳 | 模板 |
+|------|----|------|
+| Linux 生产 | systemd | `deploy/ecat-core.service` |
+| Windows（Win2003 / Win7+） | NSSM 服务 | `deploy/win2003/nssm-install.bat` |
+| 临时后台 | 脚本 | `deploy/start-supervisor.sh` |
+
+core 的 JVM 选项放部署根 `core-java.opts`（每行一个完整选项），supervisor 读取后传给 core；文件缺失时 supervisor 拒绝启动（不静默裸起）。壳的参数要点（`AppExit 0 Exit`、`SuccessExitStatus=143 75` 等）见 [deploy/README.md §7](./deploy/README.md)。
+
+### 怎么升级 core 本体
+
+通过管理台的成组升级发起，前提两个：**core 必须运行在守护形态**（纯 core 形态无人换核）；**平台包（core 本体）必须单独成批**，不与其他集成混批。切换流程：新核 jar 下载校验 → core 退出 → supervisor 翻转「当前 jar」指针 → 起新核并验证 → 成功即完成（新 supervisor 实现随新 jar 下次重启生效）。
+
+### 失败会怎样
+
+- **新核起不来**：supervisor 自动翻回旧核（自动回退，不经人工），旧核收到「上次切换失败」告知后作废该升级计划。
+- **切换发起失败**（下载校验不过、切换无法发起）：系统当场自动作废计划，无需人工处理。
+- **切换在途时人工回退**：队列页的回退操作会被**显式拒绝**（避免「计划记回退终态而排定重启照常执行」的账实分裂）。
+- **计划悬挂**（切换未实际发生，如发起后进程死亡重启）：队列页可**人工作废**该计划，作废后可重新发起升级。
+
+### 需要知道的行为
+
+- **supervisor 退出码**：0 = 有意停止（三振等人工 / core 请求停机），壳不重拉；1 = supervisor 自身故障，壳重拉；75 = 换代让位，壳强制重拉（新实现从新 jar 加载）；143 = SIGTERM 正常停。
+- **`ROLLBACK_BLOCKED`**：自动回退连安装件都翻不回去（指针落盘反复失败）时，supervisor 打出该日志行后退出码 0 等人工——绝不带着坏指针静默重启。
+- **`.corrupt-*` 留痕文件**：指针文件损坏时，引导层把原文件改名为 `<原文件名>.corrupt-<时间戳>` 后重写指针；该文件由运维按需清理，程序不删。
+- **指针文件位置**：默认 `<部署根>/.ecat-data/supervisor-pointer.properties`（记录当前 jar / 上一版 jar / 切换状态），可用 `-Decat.supervisor.pointer=<路径>` 指到别处。**不要手改**——手改需纯 ASCII（中文路径会被读成乱码按损坏处理）。
+- **可配项**（系统属性，默认即生产值，非法值启动即报错）：
+
+| 属性 | 默认 | 含义 |
+|------|------|------|
+| `ecat.supervisor.hbStaleMs` | 60000 | 心跳停滞阈值（毫秒），超时判卡死 |
+| `ecat.supervisor.bootOkTimeoutMs` | 180000 | 等启动完成的超时 |
+| `ecat.supervisor.stopTimeoutMs` | 110000 | 优雅停机等 core 退出的上限 |
+| `ecat.supervisor.backoffMs` | 1000,5000,15000 | 崩溃重起退避表 |
+| `ecat.supervisor.maxRestarts` | 3 | 三振上限 |
+| `ecat.supervisor.stableUptimeMs` | 600000 | 稳定窗：运行满此时长失败数清零 |
+| `ecat.supervisor.rollbackRetryBackoffMs` | 1000,5000,15000 | 回退落盘失败的重试退避（恰 3 项） |
+| `ecat.sidecar.hbIntervalMs` | 10000 | core 心跳节拍 |
+
+完整可配项与排障方法见 [deploy/README.md §7](./deploy/README.md)；守护机制、协议与边界的设计总览见 [Supervisor/README.md](./src/main/java/com/ecat/core/Supervisor/README.md)。
+
+---
+
 ## 开发插件
 
 详细的插件开发指南请参考：[**ECAT 集成开发教程**](./doc/tutorial/README.md)

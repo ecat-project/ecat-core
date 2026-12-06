@@ -48,12 +48,12 @@ public final class StartupPreflight {
     static String report(List<String> failures) {
         StringBuilder sb = new StringBuilder();
         sb.append("Refusing to start: ").append(failures.size())
-                .append(" startup environment check(s) failed (exit code 3 = environment, not application):\n");
+                .append(" startup environment check(s) failed (exit code 24 = STARTUP_FAILED):\n");
         for (String failure : failures) {
             sb.append("  - ").append(failure.replace("\n", "\n    ")).append('\n');
         }
         sb.append("启动拒绝：").append(failures.size())
-                .append(" 项运行环境检查不合格（退出码 3 专指环境不合格）。逐项按上述修法处理后重新启动。");
+                .append(" 项运行环境检查不合格（退出码 24 专指启动失败，STARTUP_FAILED）。逐项按上述修法处理后重新启动。");
         return sb.toString();
     }
 }

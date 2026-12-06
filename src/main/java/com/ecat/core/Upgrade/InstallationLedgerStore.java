@@ -103,6 +103,10 @@ public class InstallationLedgerStore {
         private String planId;
         private PlanType type;
         private PlanResult result;
+        /** 受控改判前的原终态（仅 COMPLETE→ROLLED_BACK 改判路径写入，其余恒 null=无改判史） */
+        private PlanResult previousResult;
+        private Instant resultAmendedAt;
+        private String amendReason;
         private Instant createdAt;
         private Instant finishedAt;
         private String snapshotPath;
@@ -174,6 +178,29 @@ public class InstallationLedgerStore {
                     new Step(name, state, existing.getStartedAt(), finishedAt, error));
         }
         write(ledger);
+    }
+
+    /**
+     * 受控改判(仅此一条路径可达):已 COMPLETE(SUCCESS)的平台计划,事后经 supervisor 回退告知
+     * (CONTEXT lastSwitch=FAILED planId 对账)证实系统已回到旧版——「成功」是当时的误记,台账
+     * 必须跟实况改判 ROLLED_BACK,同时把原结果/改判时刻/原因留进审计字段,账本不抹历史。
+     * 只接受 SUCCESS:其他终态(FAILED/CANCELLED 等)不存在「记成功能否翻案」的问题,误用即拒绝。
+     */
+    public void amendCompleteToRolledBack(String planId, String reason) {
+        if (reason == null || reason.isEmpty()) {
+            throw new IllegalArgumentException("台账改判必须带原因: " + planId);
+        }
+        Ledger ledger = readOrThrow(planId);
+        if (ledger.getResult() != PlanResult.SUCCESS) {
+            throw new IllegalStateException("台账改判仅限 SUCCESS(COMPLETE)计划,当前 "
+                    + ledger.getResult() + ": " + planId);
+        }
+        ledger.setPreviousResult(ledger.getResult());
+        ledger.setResultAmendedAt(Instant.now(clock));
+        ledger.setAmendReason(reason);
+        ledger.setResult(PlanResult.ROLLED_BACK);
+        write(ledger);
+        log.warn("[升级编排] 台账受控改判: " + planId + " SUCCESS→ROLLED_BACK (原因: " + reason + ")");
     }
 
     /** 写终态+finishedAt。已终态再 finish=状态机违例,显式拒绝。 */
@@ -305,6 +332,9 @@ public class InstallationLedgerStore {
         doc.put("planId", ledger.getPlanId());
         doc.put("type", ledger.getType() == null ? null : ledger.getType().name());
         doc.put("result", ledger.getResult() == null ? null : ledger.getResult().name());
+        doc.put("previousResult", ledger.getPreviousResult() == null ? null : ledger.getPreviousResult().name());
+        doc.put("resultAmendedAt", ledger.getResultAmendedAt() == null ? null : ledger.getResultAmendedAt().toString());
+        doc.put("amendReason", ledger.getAmendReason());
         doc.put("createdAt", ledger.getCreatedAt() == null ? null : ledger.getCreatedAt().toString());
         doc.put("finishedAt", ledger.getFinishedAt() == null ? null : ledger.getFinishedAt().toString());
         doc.put("snapshotPath", ledger.getSnapshotPath());
@@ -351,6 +381,11 @@ public class InstallationLedgerStore {
         ledger.setPlanId((String) doc.get("planId"));
         ledger.setType(PlanType.valueOf((String) doc.get("type")));
         ledger.setResult(PlanResult.valueOf((String) doc.get("result")));
+        ledger.setPreviousResult(doc.get("previousResult") == null ? null
+                : PlanResult.valueOf((String) doc.get("previousResult")));
+        ledger.setResultAmendedAt(doc.get("resultAmendedAt") == null ? null
+                : parseInstant((String) doc.get("resultAmendedAt"), file));
+        ledger.setAmendReason((String) doc.get("amendReason"));
         ledger.setCreatedAt(parseInstant((String) doc.get("createdAt"), file));
         Object finishedAt = doc.get("finishedAt");
         ledger.setFinishedAt(finishedAt == null ? null : parseInstant((String) finishedAt, file));

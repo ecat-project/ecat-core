@@ -16,8 +16,11 @@
 
 package com.ecat.core;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
 import com.ecat.core.Bus.BusRegistry;
 import com.ecat.core.ConfigEntry.ConfigEntryRegistry;
@@ -35,6 +38,8 @@ import com.ecat.core.Observability.BootTraceContext;
 import com.ecat.core.Observability.SystemHealthService;
 import com.ecat.core.Shutdown.CoreShutdown;
 import com.ecat.core.State.StateManager;
+import com.ecat.core.Supervision.CoreSidecar;
+import com.ecat.core.Supervisor.Protocol.ExitReason;
 import com.ecat.core.Task.TaskManager;
 import com.ecat.core.Upgrade.UpgradeOrchestrator;
 import com.ecat.core.Utils.Log;
@@ -255,36 +260,144 @@ public class EcatCore {
         }
     }
 
+    /**
+     * core 版本读取的包根委托点：Supervision 包按分层立法（ArchUnit 规则三）只许依赖
+     * 协议类型与本类，受护代理 CoreSidecar 取版本经此转发；权威出口仍是 {@link CoreVersions}
+     * （fat jar manifest 单源），本方法零逻辑纯转发。
+     */
+    public static String currentVersion() {
+        return CoreVersions.current();
+    }
+
+    /** 启动失败统一退出码（STARTUP_FAILED 配对码，preflight 拒启与启动期异常共用）。 */
+    private static final int STARTUP_FAILED_EXIT_CODE = ExitReason.STARTUP_FAILED.code();
+
+    /** 受护模式心跳间隔系统属性：停滞阈值可配（已拍板原则）的同族观测节拍，同样可配。 */
+    static final String HB_INTERVAL_PROPERTY = "ecat.sidecar.hbIntervalMs";
+
+    /** 心跳间隔默认值：supervisor 侧 60s 停滞判据的观测节拍（每 10 秒一行 HB）。 */
+    private static final long DEFAULT_HB_INTERVAL_MS = 10_000L;
+
+    /**
+     * 解析受护模式心跳间隔：未配置回默认 10s；配置非法（非整数 / ≤0）启动即显式失败——
+     * 配置错误静默回默认会让人误以为配置已生效（「拍脑袋常数禁进生产」同族纪律：可配≠没验证）。
+     */
+    static long sidecarHeartbeatIntervalMs() {
+        String raw = System.getProperty(HB_INTERVAL_PROPERTY);
+        if (raw == null || raw.trim().isEmpty()) {
+            return DEFAULT_HB_INTERVAL_MS;
+        }
+        long parsed;
+        try {
+            parsed = Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(HB_INTERVAL_PROPERTY + " 不是整数: " + raw, e);
+        }
+        if (parsed <= 0) {
+            throw new IllegalArgumentException(HB_INTERVAL_PROPERTY + " 必须 > 0，实际: " + raw);
+        }
+        return parsed;
+    }
+
+    /**
+     * main 的环境变量供给缝：默认 {@code System::getenv}，测试注入受护契约
+     * （包内可见 static volatile，用例 @After 还原）。
+     */
+    static volatile Supplier<Map<String, String>> environmentSource = System::getenv;
+
+    /**
+     * 启动失败退出缝：默认 {@code System::exit}，测试替换为记录器
+     * （包内可见 static volatile，用例 @After 还原）。
+     */
+    static volatile IntConsumer startupExiter = System::exit;
+
+    /**
+     * 启动失败统一出口：受护形态先经守护管道宣告 STARTUP_FAILED（宣告先于退出，supervisor
+     * 据此计入失败并退避重起），再统一退 24；纯 core 形态只退 24。报告写 stderr
+     * （日志尚未初始化，与既有 preflight 打印通道一致）。
+     *
+     * @param sidecar 受护代理，纯 core 形态为 null
+     * @param message 失败摘要（调用方保证非 null）
+     */
+    static void exitStartupFailure(CoreSidecar sidecar, String message) {
+        if (sidecar != null) {
+            sidecar.declareExit(ExitReason.STARTUP_FAILED, message);
+        }
+        System.err.println(message);
+        startupExiter.accept(STARTUP_FAILED_EXIT_CODE);
+    }
+
+    /** 启动期异常摘要：异常类名 + 消息（消息可为 null，组合后必非 null，满足协议值域）。 */
+    private static String failureSummary(Throwable failure) {
+        return failure.getClass().getSimpleName()
+                + (failure.getMessage() != null ? ": " + failure.getMessage() : "");
+    }
+
     public static void main(String[] args) {
-        // 启动前置检查放第一句（后面每一步都可能碰文件路径）：运行环境不合格拒绝启动，退出码 3。
-        // 检查项在 StartupPreflight 登记，main 只负责"不合格就退出"。日志尚未初始化，报告直接写 stderr。
+        // 受护模式代理最先启动（README §6.1 启动链）：RUN 宣告与守护通道在任何可能失败的
+        // 步骤之前就位，preflight 拒启 supervisor 也能知道是谁、为何退。纯 core 形态返回 null，
+        // 后续路径与无守护时代一字不差。心跳间隔是受护形态专属配置：只有确认受护才解析——
+        // 解析前置曾把「属性非法的纯 core」拖死（退 1 且无任何宣告）；受护形态下解析仍先于
+        // RUN 宣告失败（确定性配置错误不带着错配置上路）
+        Map<String, String> env = environmentSource.get();
+        CoreSidecar sidecar;
+        try {
+            sidecar = CoreSidecar.start(env, System.out, System.in, CoreSidecar.isSupervised(env)
+                    ? sidecarHeartbeatIntervalMs() : DEFAULT_HB_INTERVAL_MS);
+        } catch (IllegalStateException e) {
+            // 受护但契约不完整（缺 runId）：无 sidecar 可宣告，显式退 24 交壳/人工处置
+            exitStartupFailure(null, e.getMessage());
+            return; // 退出缝可替换（测试），生产 System::exit 不返回
+        }
+
+        // 启动前置检查（检查项在 StartupPreflight 登记）：运行环境不合格拒绝启动。
+        // 检查放 sidecar 之后、其他每一步都可能碰文件路径的动作之前。报告直接写 stderr。
         try {
             StartupPreflight.run();
         } catch (StartupEnvironmentException e) {
-            System.err.println(e.getMessage());
-            System.exit(3);
+            exitStartupFailure(sidecar, e.getMessage());
+            return;
         }
-        configureDevelopmentVersionSource(args);
 
-        // 这里可以添加一些初始化逻辑
+        // 实例构造在 try 外：构造器只做字段默认装配（无 IO、无注册），下方 hook 与停机链
+        // 需要引用同一实例；失败链只覆盖真正可能失败的启动步骤（init/load/runPostLoadPhase 等）
         EcatCore core = new EcatCore();
-        
-        core.init();
+        try {
+            configureDevelopmentVersionSource(args);
 
-        EcatCore.setInstance(core);
-        // 例如，加载配置文件、注册服务等
-        core.load();
+            core.init();
 
-        // 升级窗口判定段(D22):load 完成后逐 flyway 域宿主核验→COMPLETE/回滚/LOADING_FAILED
-        core.getUpgradeOrchestrator().runPostLoadPhase();
+            EcatCore.setInstance(core);
+            // 例如，加载配置文件、注册服务等
+            core.load();
+
+            // 升级窗口判定段(D22):load 完成后逐 flyway 域宿主核验→COMPLETE/回滚/LOADING_FAILED
+            core.getUpgradeOrchestrator().runPostLoadPhase();
+        } catch (RuntimeException | Error failure) {
+            if (sidecar == null) {
+                // 纯 core 形态与无守护时代一字不差：异常原样抛出（uncaught handler 打栈、退出码 1）
+                throw failure;
+            }
+            exitStartupFailure(sidecar, failureSummary(failure));
+            return;
+        }
 
         System.out.println("EcatCore initialized successfully.");
+
+        // 启动序列走完即 BOOT_OK（supervisor 收到后转 RUNNING，180s 未到按 STARTUP_FAILED）；
+        // 纯 core 形态无 sidecar，跳过
+        if (sidecar != null) {
+            sidecar.markBootOk();
+        }
 
         // 添加关闭钩子，确保优雅退出（具名：ThreadNamingArchTest 规则 3 立法，
         // 无名 shutdown hook 线程在线程普查（system/health threads）中不可归属）
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             System.out.println("EcatCore is shutting down...");
             core.shutdown();
+            // 停机宣告放 shutdown 完成之后：页内重启（21/22）先写的宣告靠首写胜出保留，
+            // 本宣告只覆盖「无人先宣告」的正常停机路径（SIGTERM / Ctrl+C / STOP / EOF）
+            CoreSidecar.declare(ExitReason.SHUTDOWN_REQUESTED, "shutdown hook");
         }, "ecat-core-shutdown"));
 
         // 保持运行，直到收到终止信号

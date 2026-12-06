@@ -7,7 +7,7 @@ ECAT 三种部署形态的 JVM 配方、启动脚本与 Win2003 32 位服务化�
 
 Java 把文件路径转成字节用的编码由进程 locale 在 JVM 启动时定死（`sun.jnu.encoding`）。非 UTF-8 时任何含中文等非 ASCII 字符的文件路径——安装目录、数据目录、用户上传的文件名——都会在运行期抛 `InvalidPathException`，代码无法规避（`-Dsun.jnu.encoding=UTF-8` 只救 java.nio 一半，`java.io.File` 的原生调用仍按真实 locale 编码）。Linux 容器默认 POSIX locale 即 ASCII，是最常见的踩坑点；Windows 不受影响（文件 API 走 UTF-16）。
 
-因此 core 启动第一句跑启动前置检查（`com.ecat.core.Startup.StartupPreflight`，检查项在其中登记，后续新增环境要求只加检查不改 main）：路径编码非 UTF-8 **拒绝启动**，stderr 打印全部不合格项、各自的实际值与修法，**退出码 3**（专指运行环境不合格，与业务启动失败区分）。
+因此 core 启动第一句跑启动前置检查（`com.ecat.core.Startup.StartupPreflight`，检查项在其中登记，后续新增环境要求只加检查不改 main）：路径编码非 UTF-8 **拒绝启动**，stderr 打印全部不合格项、各自的实际值与修法，**退出码 24**（STARTUP_FAILED 专指启动失败，受护形态下 supervisor 计入失败退避）。
 
 | 部署方式 | 怎么保证 UTF-8 |
 |---|---|
@@ -45,7 +45,7 @@ Java 把文件路径转成字节用的编码由进程 locale 在 JVM 启动时�
 
 ```
 <部署根>/
-├── ecat-core-3.0.0.jar
+├── ecat-core-4.1.0.jar
 ├── deploy/                  # 本目录（脚本随仓库分发）
 ├── logs/                    # 日志（LOG_DIR 默认，可覆盖）
 └── .ecat-data/              # core 运行数据（首次启动生成）
@@ -53,7 +53,7 @@ Java 把文件路径转成字节用的编码由进程 locale 在 JVM 启动时�
 
 ```bash
 ./deploy/start-edge-adm.sh                       # 前台参数全默认
-ECAT_JAR=/path/to/ecat-core-3.0.0.jar ./deploy/start-edge.sh   # jar 路径覆盖
+ECAT_JAR=/path/to/ecat-core-4.1.0.jar ./deploy/start-edge.sh   # jar 路径覆盖
 JAVA_BIN=/opt/jre/bin/java LOG_DIR=/data/logs ./deploy/start-edge.sh
 ```
 
@@ -106,3 +106,136 @@ integrations:
   无名/池线程归因减半）尚未出整机复测快照——**Win2003/Edge 上线前以目标安装集的
   system_health 实测线程数 ≤100（Edge ≤60）为准**，超了先查安装集是否混入 media/env-*。
 - G1 在 32 位 client VM 的可用性属实机门禁项（T1.2），过门禁前不视为已验证。
+
+## 7 · supervisor 形态（`--supervisor`，带守护）
+
+`java -jar ecat-core.jar --supervisor` = **supervisor 形态**：一个 `-Xmx16m` 薄壳 JVM（supervisor）
+拉起并看护真正的 core JVM——core 崩溃自动重起、卡死强杀、三振等人工；jar 本身不变，不带标记
+（`java -jar ecat-core.jar`）= 纯 core 形态，与今天一字不差。守护机制、协议与边界详见
+`src/main/java/com/ecat/core/Supervisor/README.md`（随代码版本管理）。
+
+**三种壳**（守护逻辑不依赖任何壳，模板都在本目录）：
+
+| 壳 | 文件 | 要点 |
+|---|---|---|
+| systemd | `ecat-core.service` | `KillMode=control-group`（supervisor 崩溃时孤儿 core 可优雅停）+ `TimeoutStopSec=130` + `StartLimitIntervalSec=300`/`StartLimitBurst=5` + `SuccessExitStatus=143 75` + `Restart=on-failure` |
+| NSSM（Win2003） | `win2003/nssm-install.bat` | 启动行 `--supervisor`；`AppExit 0 Exit`（不设则 NSSM 对退出码 0 同样重拉，「等人工」失效）+ `AppExit Default Restart` + `AppStopMethodConsole 110000`；`AppEnvironmentExtra` 指向 `core-java.opts`；树杀保持默认 |
+| 脚本后台 | `start-supervisor.sh` | `nohup setsid`；PID 文件记 supervisor；无人替 core 发信号，优雅停机全靠 supervisor 的 STOP |
+
+**core JVM 选项**：放部署根 `core-java.opts`（每行一个完整选项，`#` 注释），路径由环境变量
+`ECAT_CORE_JAVA_OPTS_FILE` 指定（缺省 = 部署根下的 `core-java.opts`）。示例文件 = Edge 配方；
+其他形态按 §1 矩阵改数值（Win2003 = Edge+ADM 768m 配方并补 `-DLOG_DIR`）。选项文件缺失时
+supervisor 拒绝启动 core：error 日志一行 + supervisor 自身退 1 → 壳按失败重拉（systemd
+`Restart=on-failure`；NSSM `AppExit Default Restart`）——5 分钟窗内反复失败由 systemd
+`StartLimitBurst=5`/`StartLimitIntervalSec=300` 收口为启动限流停机等人，不会无限循环。
+绝不静默裸起。supervisor 形态停机时间账（单一预算）：hook 入口取一个截止时刻，「有界等主循环
+收尾」与「等 core 退出」共用同一份 ≤110s——先等用掉多少、后等只剩多少，上界不翻倍；
++ kill 宽限 5s + 强杀等待 5s + 泵收尾 2s = 122s，加 JVM 退出余量 → `TimeoutStopSec=130`。
+部署前在目标机 `systemd-analyze verify deploy/ecat-core.service` 核一次——`StartLimit*` 位于
+`[Unit]` 段，旧 systemd 的兼容性未在本次验证范围内。
+
+**停机语义**：停机入口只对 supervisor 发信号（`kill -15` / `systemctl stop` / NSSM stop）→
+supervisor 停机 hook 向 core 的 stdin 写一行 `STOP` → core 走自身停机编排（预算 100s）退出 →
+supervisor 收尾退出。等不到才强杀（丢日志换活性）。绝不用 `kill -9` 打 supervisor——丢整条
+优雅停机链。
+
+**supervisor 退出码**（壳据此决定拉不拉）：
+
+| 码 | 语义 | 壳行为 |
+|---|---|---|
+| 0 | 有意停止（三振等人工 / core 请求停机 / core 自判不可恢复） | systemd `Restart=on-failure` 不拉；NSSM 必须显式 `AppExit 0 Exit` 才不拉（默认对 0 同样重拉，「等人工」会失效）。原因看 core-api.log 的 `[supervisor]` 行 |
+| 1 | supervisor 自身故障（配置非法 / 启动规格解析失败 / 杀不动的 core 无法处置） | `Restart=on-failure` / NSSM `AppExit Default Restart` 重拉；反复失败由 systemd StartLimit 收口 |
+| 75 | 换代让位（收到切换宣告，本构建无 jar 指针、未实现切换：重拉的仍是同一 jar，切换请求被丢弃；升级链期间的过渡语义） | 强制重拉（`RestartForceExitStatus=75`），从新 jar 加载新实现 |
+| 143 | SIGTERM 正常停（JVM 默认码） | 算正常停止 |
+
+**排障**：`[supervisor]` 事件行与 core 日志共写 `core-api.log`（脚本 / NSSM）或 journal
+（systemd），一行一事件（启动、RUN、BOOT_OK、EXIT 宣告、决策、强杀、三振），一眼可分。
+
+### 7.0 · 升级与回退（core 本体，须守护形态）
+
+core 本体经管理台成组升级：**平台件必须单独成批**（B1 拒绝混批），且只有 supervisor 形态
+受理（纯 core 形态 exit 后无人换核）。流程：core-api 下载新核校验 → 发 `SWITCH` → core
+宣告退出 → supervisor 翻「当前 jar」指针起新核 → BOOT_OK 三方校验（jar / 版本 / 摘要）
+一致即成功；新 supervisor 实现随新 jar 下次重启生效，目标要求更高 ABI 时切换成功后退 75
+让壳换代。
+
+**失败路径**（对使用者的行为面）：
+
+| 情形 | 行为 |
+|---|---|
+| 新核起不来（验证失败 / 新核启动失败） | 自动回退：翻回 previous 起旧核，经 stdin 告知「上次切换失败」，旧核作废该计划——自动安全网不经人工 |
+| previous 不可用（为空或文件已不在） | 退到**安装件自身**（指针 current ← 安装件） |
+| 指针落盘反复失败（重试退避 1s/5s/15s ×3 仍失败） | 打 `ROLLBACK_BLOCKED` 日志行后 supervisor 退 **0** 等人工——退 1 会被壳无限重拉，绝不带坏指针静默重起 |
+| 切换发起失败（校验不过 / 无法发起） | core-api 当场自动作废计划（原因入台账与 state.yml），无需人工 |
+| 切换在途时人工回退 | 队列页**显式拒绝**（REJECTED，原因点名在途计划）——避免「计划记回退终态而排定重启照常执行」的账实分裂 |
+| 计划悬挂（停在 LOADING 但切换未实际发生，如发起后进程死亡重启） | 队列页**作废放行**（VOIDED → CANCELLED 留台账，零已提交变更），升级可重新发起 |
+
+**坏指针留痕**：指针损坏时引导层把原文件改名为 `<原文件名>.corrupt-<epochMillis>` 后重写
+指针——`.corrupt-*` 文件由运维按需清理，引导层不做删除。
+
+**指针文件**：默认 `<部署根>/.ecat-data/supervisor-pointer.properties`，`-Decat.supervisor.pointer=<路径>`
+可改。使用面只读认知即可，**不要手改**（编码按 `Properties` 规范 ISO-8859-1，手写 UTF-8
+非 ASCII 会被读成乱码按损坏处理）：`current`/`previous` = 当前与上一版 jar 路径（+
+`currentVersion`/`previousVersion`）；`startSeq`/`bootOkSeq`/`startedAt`/`fastFails` = 引导层
+换代记账；`switchState`（NONE/VERIFYING）+ `switchTargetVersion`/`switchPlanId`/`switchRequiredAbi`/`switchTargetSha256`
+= 切换验证态五键（一个整体，状态在而键缺 = 指针损坏）。
+
+**`ecat.supervisor.*` 可配项一览**（系统属性，默认即生产值；非法值启动即抛
+IllegalArgumentException，不静默回退；键名只增不改名——`-D` 留在 drop-in / AppEnvironmentExtra
+里不随 jar 换代）：
+
+| 属性 | 默认 | 含义 |
+|---|---|---|
+| `hbStaleMs` | 60000 | 心跳停滞阈值：超时判 HUNG 强杀 |
+| `bootOkTimeoutMs` | 180000 | 等 BOOT_OK 超时：超时按 STARTUP_FAILED |
+| `stopTimeoutMs` | 110000 | 优雅停机等 core 退出上限（core 预算 100s + 余量） |
+| `killGraceMs` | 5000 | destroy 后宽限，到点 destroyForcibly |
+| `backoffMs` | 1000,5000,15000 | 崩溃重起退避表（长度必须 = maxRestarts） |
+| `maxRestarts` | 3 | 三振上限（≥1） |
+| `stableUptimeMs` | 600000 | 稳定窗：BOOT_OK 后连续运行满此时长失败数清零 |
+| `rollbackRetryBackoffMs` | 1000,5000,15000 | 回退落盘失败重试退避（恰 3 项） |
+| `pollIntervalMs` | 1000 | 退出轮询节拍（≥100ms，测试缝） |
+| `haltAt` | —（空） | 崩溃缝测试钩子（INIT 时 halt(70)），生产勿用 |
+| `pointer` | 部署根 `.ecat-data/supervisor-pointer.properties` | 指针文件路径（引导层消费） |
+| `installer` | — | 安装件 jar 位置（引导层注入，无 previous 回退的底座） |
+
+core 侧配套：`ecat.sidecar.hbIntervalMs`（心跳节拍，默认 10000，停滞阈值应保持其 2.5 倍
+以上余量）。测试缩节拍配方见 §7.1。
+
+### 7.1 · 主机自测（systemd --user）
+
+`selftest-supervisor-systemd.sh <jar 路径>` 用**真 jar** 在本机 `systemd --user` 瞬态单元里验证
+supervisor 的生产壳语义：部署根为 `mktemp -d` 临时目录（含 jar 拷贝与按需缩阈值的
+`core-java.opts`），unit 属性照本目录 `ecat-core.service`（`RestartSec=2`、`TimeoutStopSec=40s`
+为测试缩短值，生产 5s/130s）。前置：Linux + `systemd --user` 可用 + JDK 8。
+
+```bash
+./deploy/selftest-supervisor-systemd.sh /path/to/ecat-core-4.1.0.jar
+```
+
+| 场景 | 生产语义 |
+|---|---|
+| U1 启动 | `[supervisor]` 启动行 → RUN → BOOT_OK → unit active；进程树恰两个 java（supervisor 主 PID + core 子进程） |
+| U2 崩溃自愈 | `kill -9` core → 决策行（UNCLASSIFIED 计失败）→ 退避后新 core BOOT_OK；壳全程不知情（NRestarts 不变、unit 仍 active） |
+| U3 优雅停机 | `systemctl stop` → hook「发送 STOP」→ core `SHUTDOWN_SEQUENCE_COMPLETE` 经管道转发到达，无强杀记号；单元终态 inactive + Result=success（正常停，非 failed） |
+| U4 supervisor 被杀 | `kill -9` supervisor → `KillMode=control-group` 对 cgroup 余下 core 发 SIGTERM 优雅停 → `Restart=on-failure` 在 RestartSec 后重拉 → 新 core；采样器时间线证明新旧 core 无重叠；NRestarts +1 |
+| U5 三振不重拉 | core JVM 必败（`-Xmx1k`）→ 恰 4 次失败评估、退避 1s/5s/15s 逐项核对 → `CORE_FAILED` 摘要 → supervisor 退 0 → 单元 inactive、NRestarts=0（等人工，壳不重拉） |
+| U6 卡死 | `kill -STOP` core → hbStaleMs 后判 HUNG 强杀（不读宣告）→ 退避重起新 core（可选项，前五项全过才跑） |
+
+细节约定：supervisor 阈值经 `ecat.supervisor.*` 缩短（hbStaleMs=5s / bootOk=60s / stop=15s /
+killGrace=1s，退避表保持生产 1s/5s/15s 不缩——U5 的断言对象就是这张表）；core 侧心跳节拍经
+`ecat.sidecar.hbIntervalMs=2000` 同步缩短（生产 10s），保持 hbStaleMs 为心跳周期 2.5 倍余量。
+每次动作前记日志偏移量，断言只认其后新行（防旧行假 PASS）；进程识别 = 单元主 PID（supervisor）
++ 其子进程中「含 `-jar` 且不含 `--supervisor`」者（core），动手前打印并核对命令行。原始日志
+（unit.log / 采样器时间线）留存于脚本打印的证据目录；退出码 = FAIL 数。
+
+**已知平台收场形态（非 ecat 缺陷，Temurin 8 × systemd 255 --user 实测）**：`systemctl stop`
+下 supervisor JVM 以 `CLD_EXITED(0)` 收场（0 = 决策层按 core 请求停机评估的合法退出码表条目），
+手动 `kill -15` 则为 `CLD_KILLED(143)`；无 ecat 代码的最小 JVM 同机同形复现，故 U3 对退出码收
+`{0,143}` 两值——两者对壳同为「正常停止」，`Result=success`、单元 inactive 的生产语义不受影响。
+本机未复现出 `SuccessExitStatus=143` 的收编路径（143 形态只在手动 kill 下出现，且那是
+CLD_KILLED，本就不经 SuccessExitStatus）。
+
+**没覆盖的**：NSSM / Windows Ctrl+C 双达形态；退出码 75 的换代重拉（P0 无切换实现，重拉的
+仍是同一 jar）；生产 130s 停机窗（测试缩为 40s + stopTimeoutMs=15s，长预算下的强杀兜底路径
+只有 U6 的 HUNG 变体）；`StartLimit*` 启动限流。

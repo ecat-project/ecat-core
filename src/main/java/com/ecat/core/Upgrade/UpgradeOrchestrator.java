@@ -9,6 +9,8 @@ import com.ecat.core.EcatCore;
 import com.ecat.core.Integration.DependencyInfo;
 import com.ecat.core.Integration.IntegrationInfo;
 import com.ecat.core.Integration.IntegrationState;
+import com.ecat.core.Supervision.CoreSidecar;
+import com.ecat.core.Supervisor.Protocol.ControlLine;
 import com.ecat.core.Upgrade.InstallationLedgerStore.CoordinateTrack;
 import com.ecat.core.Upgrade.InstallationLedgerStore.Ledger;
 import com.ecat.core.Upgrade.InstallationLedgerStore.PlanResult;
@@ -94,13 +96,28 @@ public class UpgradeOrchestrator {
 
     /**
      * 人工回滚受理回执:ACCEPTED=已受理,整程执行转后台;REJECTED=显式拒绝(零已提交
-     * 变更/无活动计划);VOIDED=整队作废(零已提交变更队首的整队语义,受理线程簿记完成)。
-     * 回执≠终态回报(rev-T-1-9 裁定:同步等终态=REST 线程被回滚 IO 绑死,受理即返回)。
+     * 变更/无活动计划/平台切换在途);VOIDED=作废(零已提交变更队首的整队语义/悬挂平台
+     * 计划收口,受理线程簿记完成)。reason=人读原因,随回执透出给调用方渲染:REJECTED
+     * 的平台切换在途分支与 VOIDED 的悬挂作废分支有值,其余(既有 REJECTED 路径/ACCEPTED/
+     * 零变更整队 VOIDED)恒 null。回执≠终态回报(rev-T-1-9 裁定:同步等终态=REST 线程被
+     * 回滚 IO 绑死,受理即返回)。
      */
     @Value
     public static class RollbackReceipt {
         String planId;
         ReceiptState state;
+        /** 人读原因(透出给调用方;取值见类注释,其余路径恒 null) */
+        String reason;
+
+        public RollbackReceipt(String planId, ReceiptState state) {
+            this(planId, state, null);
+        }
+
+        public RollbackReceipt(String planId, ReceiptState state, String reason) {
+            this.planId = planId;
+            this.state = state;
+            this.reason = reason;
+        }
     }
 
     /**
@@ -200,7 +217,43 @@ public class UpgradeOrchestrator {
      * 后续 PENDING 由下个 boot 续推);首败命中停队词表→余队冻结显式上报。
      */
     public void runPreLoadPhase() {
+        reconcileRolledBackLedgers();
         runQueue(new HashSet<String>());
+    }
+
+    /**
+     * 启动期台账对账（Quiet、幂等）：state 已 ROLLED_BACK 而台账 result 仍 SUCCESS 的平台计划，
+     * 补一次受控改判——判定窗的改判是一次性机会（告知一次性消费），当时台账 IO/解析故障会让
+     * 「台账 SUCCESS、系统在旧版」永久滞留；每个 boot 重试一次直到账实一致。失败只记日志，
+     * 不阻塞队列推进。
+     */
+    private void reconcileRolledBackLedgers() {
+        if (!Files.isDirectory(queueRoot)) {
+            return;
+        }
+        for (Path dir : listPlanDirs()) {
+            QueuePlan plan;
+            try {
+                plan = QueuePlan.load(dir);
+            } catch (UpgradeStateException unreadable) {
+                log.warn("[升级编排] 启动期台账对账跳过（计划不可读）: " + dir.getFileName()
+                        + " - " + unreadable.getMessage());
+                continue;
+            }
+            if (plan.getState() != PlanState.ROLLED_BACK || !isPlatformPlan(plan)) {
+                continue;
+            }
+            try {
+                Optional<Ledger> ledger = ledgerStore.read(plan.getPlanId());
+                if (ledger.isPresent() && ledger.get().getResult() == InstallationLedgerStore.PlanResult.SUCCESS) {
+                    ledgerStore.amendCompleteToRolledBack(plan.getPlanId(),
+                            "启动期对账：计划已按 supervisor 回退收场而台账仍记成功，按实况补改判");
+                }
+            } catch (RuntimeException reconcileFailure) {
+                log.warn("[升级编排] 启动期台账对账失败（下次启动重试）: " + plan.getPlanId()
+                        + " - " + reconcileFailure.getMessage());
+            }
+        }
     }
 
     /**
@@ -269,6 +322,8 @@ public class UpgradeOrchestrator {
     /**
      * B4b+B5 判定+B6(main 在 core.load() 后调用):逐 flyway 域宿主 registry 直查→
      * 全过 COMPLETE/宿主败回滚/目标败 LOADING_FAILED(D24 零自动回滚)。
+     * 平台计划(core 坐标)走平台判定:判据=当前核版本 vs 计划目标版本,supervisor 的
+     * 切换回退告知(CONTEXT lastSwitch=FAILED)在此消费。
      * 幂等防重入(AtomicBoolean):二次调用直接返回。
      */
     public void runPostLoadPhase() {
@@ -278,19 +333,66 @@ public class UpgradeOrchestrator {
         // 判定窗整体入单锁(装载+判定原子):与后台回滚执行体互斥——锁外装载的 plan
         // 可能已被受理回滚推至终态,陈旧实例再判定=终态被 LOADING_FAILED 复活(账实分裂)
         synchronized (stateLock) {
+            // 回退告知一次性消费(无论是否认领得出计划):陈旧告知滞留会把「上一次切换的失败」
+            // 误安到将来某个无关计划头上(错误作废);无对象可认领时显式 warn 留痕
+            ControlLine switchContext = consumeSidecarSwitchContext();
             QueuePlan plan = findPlanInState(PlanState.LOADING);
-            if (plan == null) {
+            if (plan != null) {
+                try {
+                    judgeAfterLoad(plan, switchContext);
+                } catch (RuntimeException e) {
+                    log.error("[升级编排] 编排器自身异常(变更段,保守回滚) plan=" + plan.getPlanId()
+                            + ": " + e.getMessage(), e);
+                    rollbackInternal(plan, true);
+                }
+                return;
+            }
+            if (switchContext == null) {
                 log.debug("无 LOADING 态计划,post-load 判定跳过");
                 return;
             }
-            try {
-                judgeAfterLoad(plan);
-            } catch (RuntimeException e) {
-                log.error("[升级编排] 编排器自身异常(变更段,保守回滚) plan=" + plan.getPlanId()
-                        + ": " + e.getMessage(), e);
-                rollbackInternal(plan, true);
-            }
+            // 无 LOADING 计划但告知在场:按计划号认领档案改判——新核先标 COMPLETE、
+            // 事后才回退的场景,台账/计划的「成功」必须能被现场证据纠正
+            retconFailedSwitchByArchive(switchContext);
         }
+    }
+
+    /**
+     * 回退告知按计划号认领:判定窗没有 LOADING 计划时,告知指向的如果是活动计划
+     * (典型:新核 B5 已标 COMPLETE、之后 supervisor 回退)或已 COMPLETE 的平台计划,按回退
+     * 终态收场(ROLLED_BACK)——「台账成功而系统在旧版」的账实分裂到此纠正。计划号未知/
+     * 已是其他终态/人工回滚进行中 → 忽略不抛(告知已消费,不误伤)。
+     */
+    private void retconFailedSwitchByArchive(ControlLine switchContext) {
+        String planId = switchContext.getPlanId();
+        QueuePlan claimed;
+        try {
+            claimed = QueuePlan.load(queueRoot.resolve(planId));
+        } catch (UpgradeStateException unreadable) {
+            log.warn("[升级编排] 收到切换回退告知(planId=" + planId + ")但计划不存在或损坏,已消费忽略");
+            return;
+        }
+        PlanState claimedState = claimed.getState();
+        if (claimedState == PlanState.ROLLING_BACK
+                || (TERMINAL_STATES.contains(claimedState) && claimedState != PlanState.COMPLETE)) {
+            log.warn("[升级编排] 收到切换回退告知(planId=" + planId + ")但计划处于 "
+                    + claimedState + ",已消费忽略(不翻既定终态)");
+            return;
+        }
+        if (claimedState == PlanState.COMPLETE && !isPlatformPlan(claimed)) {
+            log.warn("[升级编排] 收到切换回退告知(planId=" + planId + ")但计划是非平台的 COMPLETE,"
+                    + "已消费忽略(集成计划无切换链语义)");
+            return;
+        }
+        log.warn("[升级编排] 切换回退告知认领档案计划(planId=" + planId + ",当前态 "
+                + claimedState + ")→ 改判 ROLLED_BACK(系统确已回到旧版)");
+        rollbackTerminatedBySupervisor(claimed, switchContext);
+    }
+
+    /** sidecar 回退告知取用:纯 core 形态(无 sidecar)恒 null。 */
+    private ControlLine consumeSidecarSwitchContext() {
+        CoreSidecar sidecar = CoreSidecar.current();
+        return sidecar == null ? null : sidecar.consumeContext();
     }
 
     // ==================== B0 拾取与分流 ====================
@@ -400,11 +502,14 @@ public class UpgradeOrchestrator {
         // (DB_UPGRADING 态保留=状态机词表 wire 兼容;域级子标记随 db: 块退役不再写)
     }
 
-    /** B3 提交标记核验:逐 item yml version==target;不符=提交声称与盘面冲突 */
+    /** B3 提交标记核验:逐 item yml version==target;不符=提交声称与盘面冲突(平台条目无 yml 面,跳过) */
     private void verifyCommittedFace(QueuePlan plan) {
         Map<String, Map<String, Object>> itgs = integrationsOf(
                 core.getIntegrationManager().loadIntegrationsConfig());
         for (Item item : plan.getManifest().getItems()) {
+            if (Const.CORE_COORDINATE.equals(item.getCoordinate())) {
+                continue;   // 平台条目:提交面=supervisor 指针翻转,正确性由 B5 版本判定兜底
+            }
             Map<String, Object> entry = itgs.get(item.getCoordinate());
             if (entry == null || !item.getTargetVersion().equals(entry.get("version"))) {
                 throw new UpgradeStateException("已提交标记与 yml 盘面冲突(B3 声称已提交): "
@@ -425,6 +530,22 @@ public class UpgradeOrchestrator {
 
     private List<String> verifyManifest(QueuePlan plan) {
         List<String> failures = new ArrayList<>();
+        // B1 拒绝混批:平台件的校验面(受护形态/禁降级/manifest ABI)与集成件的
+        // 校验面(integrations.yml 前提/requires_core/依赖)互相不可达,同批会让其中一面静默
+        // 失守——平台件必须单独成批,整计划拒绝
+        boolean hasPlatformItem = false;
+        boolean hasIntegrationItem = false;
+        for (Item item : plan.getManifest().getItems()) {
+            if (Const.CORE_COORDINATE.equals(item.getCoordinate())) {
+                hasPlatformItem = true;
+            } else {
+                hasIntegrationItem = true;
+            }
+        }
+        if (hasPlatformItem && hasIntegrationItem) {
+            failures.add("平台件须单独成批: 计划混含 core 平台件与集成件,整计划拒绝");
+            return failures;
+        }
         Map<String, Map<String, Object>> doc = core.getIntegrationManager().loadIntegrationsConfig();
         Map<String, Map<String, Object>> itgs = integrationsOf(doc);
         Set<String> planCoordinates = new HashSet<>();
@@ -434,8 +555,9 @@ public class UpgradeOrchestrator {
         for (Item item : plan.getManifest().getItems()) {
             String coordinate = item.getCoordinate();
             if (Const.CORE_COORDINATE.equals(coordinate)) {
-                failures.add(coordinate + " 为 core 自身坐标——core 升级走发车头位人工链,"
-                        + "自动化排除(升级队列不收 core 坐标)");
+                // 平台条目(core 自身坐标)走平台门:核心升级不再整队作废,按受护形态与
+                // 版本/ABI 判据放行或拒绝(判据见 verifyPlatformItem)
+                failures.addAll(verifyPlatformItem(item));
                 continue;
             }
             Map<String, Object> entry = itgs.get(coordinate);
@@ -460,6 +582,52 @@ public class UpgradeOrchestrator {
             failures.addAll(verifyFiles(item));
             failures.addAll(verifyRequiresCore(item));
             failures.addAll(verifyDependencies(item, planCoordinates, itgs));
+        }
+        return failures;
+    }
+
+    /**
+     * 平台条目 B1 门(core 自身坐标):普通集成条目的 integrations.yml 前提/requires_core/
+     * 依赖声明对 core 坐标不成立(core 不在 integrations.yml、无 requires_core 语义),
+     * 改验四判据,任一不过=整队作废(与普通门同一作废路径):
+     * ①非受护形态拒绝——无 supervisor 接管时 exit 无人换核,计划只会悬挂,必须 fail-closed;
+     * ②目标版本必须严格大于当前核版本(semver 全序,跨大版本按同一比较放行;同版本=空操作、
+     *   降级=倒退方向,均拒——版本比较工具能力内的完整规则,不另设大版本特例);
+     * ③暂存核 jar 落盘完整性(存在+sha256 实算比对,与 switchToCore 同判据,纵深复验);
+     * ④目标 jar manifest 必须声明 {@code Ecat-Supervisor-Abi} 且为正整数(缺失=对运行中
+     *   supervisor 的兼容性无从判定,非正整数=声明值本身非法,均在校验期拒绝)。
+     */
+    private List<String> verifyPlatformItem(Item item) {
+        List<String> failures = new ArrayList<>();
+        if (CoreSidecar.current() == null) {
+            failures.add(item.getCoordinate() + " 为 core 自身坐标——非受护形态(无 supervisor 接管)"
+                    + "无法执行 core 自升级,拒绝平台计划");
+            return failures;
+        }
+        try {
+            Version target = Version.parse(item.getTargetVersion());
+            Version current = Version.parse(CoreVersions.current());
+            if (target.compareTo(current) <= 0) {
+                failures.add(item.getCoordinate() + " 目标版本(" + item.getTargetVersion()
+                        + ")必须大于当前核版本(" + current + "):禁降级与同版本空操作");
+            }
+        } catch (IllegalArgumentException e) {
+            failures.add(item.getCoordinate() + " 版本无法解析(目标=" + item.getTargetVersion()
+                    + " 当前=" + CoreVersions.current() + "): " + e.getMessage());
+        }
+        failures.addAll(verifyFiles(item));
+        ManifestFile jarFile = jarEntryOf(item);
+        if (jarFile != null && Files.isRegularFile(m2Path(jarFile.getGroupId(), jarFile.getArtifactId(),
+                jarFile.getVersion(), jarFile.getFilename()))) {
+            Path jarPath = m2Path(jarFile.getGroupId(), jarFile.getArtifactId(),
+                    jarFile.getVersion(), jarFile.getFilename());
+            try {
+                // 严格 ABI 声明:缺失或非正整数 = 校验期拒绝——对 supervisor
+                // 的兼容性无从判定/声明值非法的包,不放它进切换链
+                TargetJarManifest.requiredSupervisorAbi(jarPath);
+            } catch (IllegalStateException e) {
+                failures.add(item.getCoordinate() + " " + e.getMessage());
+            }
         }
         return failures;
     }
@@ -556,6 +724,11 @@ public class UpgradeOrchestrator {
         Map<String, Map<String, Object>> itgs = integrationsOf(doc);
         for (Item item : plan.getManifest().getItems()) {
             String coordinate = item.getCoordinate();
+            if (Const.CORE_COORDINATE.equals(coordinate)) {
+                // 平台条目无 integrations.yml 面:core 的「提交」由 supervisor 翻指针承担
+                // (SWITCH+SWITCH_CORE),yml 翻转对 core 坐标既不成立也无需成立
+                continue;
+            }
             Map<String, Object> entry = itgs.get(coordinate);
             if (item.getInstalledVersion() != null) {
                 if (entry == null) {
@@ -585,6 +758,9 @@ public class UpgradeOrchestrator {
         Map<String, Map<String, Object>> readBackItgs = integrationsOf(
                 core.getIntegrationManager().loadIntegrationsConfig());
         for (Item item : plan.getManifest().getItems()) {
+            if (Const.CORE_COORDINATE.equals(item.getCoordinate())) {
+                continue;   // 平台条目无 yml 面,读回核验同样跳过(判定归 B5 版本判定)
+            }
             Map<String, Object> entry = readBackItgs.get(item.getCoordinate());
             if (entry == null || !item.getTargetVersion().equals(entry.get("version"))) {
                 throw new UpgradeStateException("B3 提交验证失败(version!=target): " + item.getCoordinate()
@@ -596,7 +772,12 @@ public class UpgradeOrchestrator {
 
     // ==================== B5 判定+B6 ====================
 
-    private void judgeAfterLoad(QueuePlan plan) {
+    private void judgeAfterLoad(QueuePlan plan, ControlLine switchContext) {
+        // 平台计划(core 坐标)走平台判定:core 不在 registry/integrations.yml,判据=版本对比
+        if (isPlatformPlan(plan)) {
+            judgePlatformPlan(plan, switchContext);
+            return;
+        }
         // B5 判定(registry 直查权威;enabled=false 目标豁免加载要求=合法停用终态)。
         // 数据迁移不再由本窗判定(db: 块已退役,迁移由装载注册点机制自然执行),
         // 本判定只认目标坐标装载成败。
@@ -617,6 +798,79 @@ public class UpgradeOrchestrator {
             return;
         }
         loadingFailed(plan, missingTargets);
+    }
+
+    /** 平台计划判定:manifest 含 core 坐标条目即按平台语义处置(混批时集成条目也走本分支之外的原门,单发平台计划=纯平台条目)。 */
+    private boolean isPlatformPlan(QueuePlan plan) {
+        for (Item item : plan.itemsOrEmpty()) {
+            if (Const.CORE_COORDINATE.equals(item.getCoordinate())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 平台件 COMPLETE/作废判定(新核接管后在本窗自判):
+     * ①当前核版本==目标版本 → COMPLETE(supervisor 已翻指针且新核接管,升级达成);
+     * ②未达版本但有 supervisor 回退告知(CONTEXT lastSwitch=FAILED 且 planId 对上)→
+     *   按回退终态收场(ROLLED_BACK,沿用既有台账与文案语义;回退执行体=supervisor 翻回
+     *   previous,本窗只记账不执行);
+     * ③未达版本且无告知 → 保持活动+warn(计划悬挂:等人工处置或下次 switchToCore 续推,
+     *   不猜测终态——版本没到,既不能判成也不能判败)。
+     */
+    private void judgePlatformPlan(QueuePlan plan, ControlLine switchContext) {
+        Item platformItem = platformItemOf(plan);
+        String target = platformItem.getTargetVersion();
+        String current = CoreVersions.current();
+        if (current.equals(target)) {
+            completePlan(plan);
+            return;
+        }
+        if (isFailedSwitchContext(switchContext, plan.getPlanId())) {
+            rollbackTerminatedBySupervisor(plan, switchContext);
+            return;
+        }
+        log.warn("[升级编排] 平台计划悬挂: plan=" + plan.getPlanId() + " 当前核版本=" + current
+                + " 目标=" + target + ",无切换回退告知——保持活动,待人工处置或下次切换续推(不猜测终态)");
+    }
+
+    /** 回退告知匹配:CONTEXT 控制行 + lastSwitch=FAILED + planId 对上本计划。 */
+    private boolean isFailedSwitchContext(ControlLine switchContext, String planId) {
+        return switchContext != null
+                && switchContext.getKind() == ControlLine.Kind.CONTEXT
+                && "FAILED".equals(switchContext.getLastSwitch())
+                && planId.equals(switchContext.getPlanId());
+    }
+
+    /**
+     * supervisor 已回退(supervisor 翻回 previous 起旧核,旧核即当前进程)的计划收场:
+     * 台账终态先行、state.yml 终态随后的既有落盘次序;状态=ROLLED_BACK(系统确已回到
+     * 升级前,与既有回退终态语义一致);步骤记 switch-rollback 供升级页面归因。
+     */
+    private void rollbackTerminatedBySupervisor(QueuePlan plan, ControlLine switchContext) {
+        String planId = plan.getPlanId();
+        String reason = "supervisor 回退：core 切换未成功（CONTEXT lastSwitch="
+                + switchContext.getLastSwitch() + "），旧核已接管，计划按回退终态收场";
+        recordStepQuiet(planId, "switch-rollback", StepState.FAILED, reason);
+        // 台账改判是旁路面：读/写失败（缺失/损坏/目录只读）不得拖垮旧核启动，也绝不能让
+        // 「计划收场」这步跟着失败——失败记 error，启动期对账会在下个 boot 补改判
+        try {
+            Optional<Ledger> ledger = ledgerStore.read(planId);
+            if (ledger.isPresent() && ledger.get().getResult() == InstallationLedgerStore.PlanResult.SUCCESS) {
+                // 台账已 SUCCESS（新核先标 COMPLETE、事后才回退）：走受控改判，让台账跟实况，
+                // 原 SUCCESS 留审计痕迹；RUNNING/未建账走常规终态写入
+                ledgerStore.amendCompleteToRolledBack(planId, reason);
+            } else {
+                finishIfRunningQuiet(planId, PlanResult.ROLLED_BACK);
+            }
+        } catch (RuntimeException amendFailure) {
+            log.error("[升级编排] 台账改判失败（主结果不变，启动期对账会补试）: " + planId
+                    + " - " + amendFailure.getMessage());
+        }
+        plan.recordError(reason);
+        plan.stateTransition(PlanState.ROLLED_BACK);
+        log.warn("[升级编排] ROLLED_BACK(supervisor 回退): " + planId + " —— 旧核已接管,计划收场");
     }
 
     /** LOADING_FAILED(D24):零自动回滚;台账保持 RUNNING+recordStep(finish 会撞 finish-once+保留期双陷阱) */
@@ -647,6 +901,106 @@ public class UpgradeOrchestrator {
         plan.stateTransition(PlanState.COMPLETE);
         ledgerStore.pruneRetention();
         log.info("[升级编排] COMPLETE: " + plan.getPlanId() + " —— 台账 SUCCESS,遗留展示字段已清");
+    }
+
+    // ==================== 平台切换受理(switchToCore 的队列面) ====================
+
+    /** switchToCore 校验所需的平台载荷(staged 核 jar 路径/摘要/目标版本)。 */
+    @Value
+    public static class PlatformSwitchPlan {
+        Path jarPath;
+        String sha256;
+        String targetVersion;
+    }
+
+    /**
+     * 平台切换前置校验(队列面,只读零变更):计划存在、未至终态/回滚中、含 core 平台条目、
+     * 条目有 jar 文件条目——任一不成立即抛(IAE=计划不存在,IllegalStateException=其余),
+     * 成功返回暂存载荷。文件完整性/sha256/manifest 版本等执行面校验归调用方(switchToCore)。
+     */
+    public PlatformSwitchPlan preparePlatformSwitch(String planId) {
+        if (planId == null || planId.isEmpty()) {
+            throw new IllegalArgumentException("planId 必填");
+        }
+        Path planDir = queueRoot.resolve(planId);
+        if (!Files.isDirectory(planDir)) {
+            throw new IllegalArgumentException("未知 plan: " + planId);
+        }
+        QueuePlan plan = QueuePlan.load(planDir);
+        if (TERMINAL_STATES.contains(plan.getState()) || plan.getState() == PlanState.ROLLING_BACK) {
+            throw new IllegalStateException("计划已终态或回滚中,不可发起切换(" + plan.getState() + "): " + planId);
+        }
+        Item platformItem = platformItemOf(plan);
+        if (platformItem == null) {
+            throw new IllegalStateException("计划不含 core 平台条目(非平台计划): " + planId);
+        }
+        ManifestFile jarFile = jarEntryOf(platformItem);
+        if (jarFile == null) {
+            throw new IllegalStateException("平台条目无 jar 文件条目: " + planId);
+        }
+        return new PlatformSwitchPlan(
+                m2Path(jarFile.getGroupId(), jarFile.getArtifactId(),
+                        jarFile.getVersion(), jarFile.getFilename()),
+                jarFile.getSha256(), platformItem.getTargetVersion());
+    }
+
+    /**
+     * 平台切换执行前置写:台账建账(B0 同构)+计划置入 LOADING。平台计划不经 B1~B4 的
+     * integrations.yml 面(提交=supervisor 翻指针),判定窗=切换后新核的 runPostLoadPhase——
+     * 「先写 state 再执行」不变量下的执行前置:LOADING 落盘后才发 SWITCH,切换失败回退的
+     * 旧核与本核都按 LOADING 语义在判定窗收敛(COMPLETE/回退终态/悬挂 warn)。
+     * 已在 LOADING(悬挂计划续推)幂等直过。
+     */
+    public void beginPlatformSwitch(String planId) {
+        QueuePlan plan = QueuePlan.load(queueRoot.resolve(planId));
+        ensureLedger(plan);
+        if (plan.getState() != PlanState.LOADING) {
+            plan.stateTransition(PlanState.LOADING);
+        }
+    }
+
+    /**
+     * switchToCore 准入门(与 B1 同一套平台判据的 core 侧兜底):core-api 入队后直切
+     * 不经过 B0 队列链,若不在此把门,B1 的禁降级/混批/落盘完整/ABI 声明就全部失守。判据:
+     * ①平台件须单独成批(混批整计划拒绝);②受护形态、目标>当前核(禁降级/同版本空操作)、
+     * 暂存核 jar 落盘完整、manifest 必须声明正整数 ABI(严格版,与 B1 同源)。
+     * 对已 LOADING 的悬挂计划同样复检(悬挂可长达多日,期间核版本与盘面都会变;幂等只指
+     * 「不重复置态」——置态归 beginPlatformSwitch,本门只判可见盘面)。任一不过 → 计划作废
+     * (CANCELLED,原因进 state.yml 与台账)并返回原因列表;通过返回空列表。
+     */
+    public List<String> admitPlatformSwitchOrVoid(String planId) {
+        QueuePlan plan = QueuePlan.load(queueRoot.resolve(planId));
+        List<String> failures = new ArrayList<>();
+        boolean hasPlatformItem = false;
+        boolean hasIntegrationItem = false;
+        for (Item item : plan.getManifest().getItems()) {
+            if (Const.CORE_COORDINATE.equals(item.getCoordinate())) {
+                hasPlatformItem = true;
+            } else {
+                hasIntegrationItem = true;
+            }
+        }
+        if (hasPlatformItem && hasIntegrationItem) {
+            failures.add("平台件须单独成批: 计划混含 core 平台件与集成件,整计划拒绝");
+        } else if (hasPlatformItem) {
+            failures.addAll(verifyPlatformItem(platformItemOf(plan)));
+        }
+        if (!failures.isEmpty()) {
+            String reason = "平台切换准入门拒绝: " + String.join("; ", failures);
+            cancelPlan(plan, reason);
+            log.error("[升级编排] " + reason + " (planId=" + planId + ")");
+        }
+        return failures;
+    }
+
+    /** 计划内 core 平台条目(首个 core 坐标条目);非平台计划=null。 */
+    private Item platformItemOf(QueuePlan plan) {
+        for (Item item : plan.itemsOrEmpty()) {
+            if (Const.CORE_COORDINATE.equals(item.getCoordinate())) {
+                return item;
+            }
+        }
+        return null;
     }
 
     // ==================== 回滚(自动触发与人工入口同一执行体) ====================
@@ -753,7 +1107,91 @@ public class UpgradeOrchestrator {
 
     // ==================== 人工入口(三入口分工边界;异步受理语义) ====================
 
-    /** 可回退态=已提交变更段(B3 起);受理与后台执行体资格重验共用同一判据 */
+    /**
+     * 平台计划切换在途(LOADING)的人工回退统一拒绝原因:平台计划的回退执行体只有
+     * supervisor(新核启动失败自动翻回 previous 并告知旧核),人工「快照还原」触不到换核面
+     * ——受理会把计划记成回退终态而排定的重启照常执行,账实分裂。
+     */
+    private static final String PLATFORM_SWITCH_INITIATED_ROLLBACK_REASON =
+            "平台切换已发起，无法人工回退；新核启动失败时系统会自动回退到升级前版本";
+
+    /**
+     * 平台计划悬挂(LOADING 但切换未实际发生)经人工回退入口作废的原因:悬挂计划零已提交
+     * 变更(提交面=supervisor 翻指针,从未翻动作废即收口),作废放行队列,升级可重新发起。
+     */
+    private static final String HANGING_PLATFORM_PLAN_VOID_REASON =
+            "切换未实际发生（系统仍在升级前版本），计划已作废；可重新发起平台升级";
+
+    /**
+     * 平台计划已运行目标版本(新核已接管,启动判定窗尚未收口)的作废拒绝原因:升级成败的
+     * 收口归判定窗,人工作废不抢——此时作废会把成功升级错记成 CANCELLED。
+     */
+    private static final String TARGET_VERSION_RUNNING_ROLLBACK_REASON =
+            "系统已运行目标版本，计划由启动判定收口，不可作废";
+
+    /** 平台切换在途标记(进程内,不落盘;switchToCore 发起段置位,发起失败即清,重启自然消失) */
+    private final Set<String> switchInFlight = new HashSet<>();
+
+    /**
+     * 平台切换发起段置位「本计划切换已发起」:与人工回退入口/执行体共用 stateLock 串行化
+     * ——发起先到则作废被拒,作废先到则计划终态、发起准入门拒。标记不落盘:重启后仍停在
+     * LOADING 且无标记的即真悬挂(切换从未发生或发起段中途进程死亡),按悬挂语义收口。
+     * 发起段失败经 {@link #voidFailedSwitchInitiation} 清除并当场作废计划。
+     */
+    public void markSwitchInFlight(String planId) {
+        synchronized (stateLock) {
+            switchInFlight.add(planId);
+        }
+    }
+
+    /**
+     * 切换发起失败当场作废(清在途标记与计划作废同一 stateLock 临界节):平台计划不停留
+     * PENDING/LOADING 悬挂,队列不被孤儿条目拦死;原因进台账 cancel 步与 state.yml error。
+     * 已终态/回滚中不重复写(准入门拒绝路径已自行作废);计划不可读仅记日志,不掩盖原异常
+     * (调用方按原样重抛)。人工作废入口保留为崩溃类悬挂(进程死于发起段中途)的兜底。
+     */
+    public void voidFailedSwitchInitiation(String planId, String reason) {
+        synchronized (stateLock) {
+            switchInFlight.remove(planId);
+            QueuePlan plan;
+            try {
+                plan = QueuePlan.load(queueRoot.resolve(planId));
+            } catch (UpgradeStateException unreadable) {
+                log.error("[升级编排] 切换发起失败作废跳过(计划不可读): " + planId
+                        + " - " + unreadable.getMessage());
+                return;
+            }
+            if (TERMINAL_STATES.contains(plan.getState()) || plan.getState() == PlanState.ROLLING_BACK) {
+                log.info("[升级编排] 切换发起失败作废跳过(计划已终态或回滚中,不重复写): "
+                        + planId + "=" + plan.getState());
+                return;
+            }
+            cancelPlan(plan, reason);
+        }
+    }
+
+    /** 平台计划 ∧ LOADING:切换在途(标记在)与悬挂(无标记)共有的判形,处置由标记区分 */
+    private boolean isLoadingPlatformPlan(QueuePlan plan) {
+        return isPlatformPlan(plan) && plan.getState() == PlanState.LOADING;
+    }
+
+    /**
+     * 锁内重装计划(作废/拒绝判定以盘面事实为准,不用锁外装载的陈旧实例落盘——判定窗
+     * 可能已在装载与进锁之间收口计划):装载期撕裂=保守处置转后台并返回 null,调用方以
+     * 受理回执收口(与既有损坏分支同族)。
+     */
+    private QueuePlan reloadPlanForDecisionUnderLock(String planId) {
+        try {
+            return QueuePlan.load(queueRoot.resolve(planId));
+        } catch (UpgradeStateException unreadable) {
+            log.info("[升级编排] 回退判定锁内重装损坏,保守处置转后台: " + planId);
+            conservativeForCorrupt(queueRoot.resolve(planId), unreadable);
+            return null;
+        }
+    }
+
+    /** 可回退态=已提交变更段(B3 起);受理与后台执行体资格重验共用同一判据
+     *  (平台计划 LOADING 例外的处置门叠在其上:在途拒绝/悬挂作废,见 isLoadingPlatformPlan) */
     private static boolean isRollbackEligible(PlanState state) {
         switch (state) {
             case PROGRAM_UPGRADING:
@@ -794,14 +1232,34 @@ public class UpgradeOrchestrator {
             log.info("[升级编排] 受理后计划处于不可回退态(" + plan.getState() + "),回滚不执行: " + planId);
             return;
         }
+        if (isLoadingPlatformPlan(plan)) {
+            // 受理/执行交错窗:受理时计划还在提交段瞬态,执行时已到 LOADING——与受理口
+            // 同一处置门在此重验(本执行体装载/判定/处置同一临界节,无陈旧实例面)
+            if (switchInFlight.contains(planId)) {
+                log.info("[升级编排] 受理后计划为切换在途的平台计划,回滚不执行: " + planId);
+                return;
+            }
+            if (CoreVersions.current().equals(platformItemOf(plan).getTargetVersion())) {
+                log.info("[升级编排] 受理后计划系统已运行目标版本,不作废,留判定窗收口: " + planId);
+                return;
+            }
+            log.info("[升级编排] 受理后计划为悬挂平台计划,按作废收口: " + planId);
+            cancelPlan(plan, HANGING_PLATFORM_PLAN_VOID_REASON);
+            if (cancelRest) {
+                cancelRemainingPlans(planId, HANGING_PLATFORM_PLAN_VOID_REASON);
+            }
+            return;
+        }
         rollbackInternal(plan, cancelRest);
     }
 
     /**
      * 单 plan 已提交变更回退——**异步受理口**:受理即建账/校验状态,同步返回受理回执,
      * 整程执行转后台命名线程;终态经台账+currentPlanSnapshot 轮询可见。不波及余队。
-     * 零已提交变更(PENDING~BACKED_UP 段)=REJECTED 显式拒绝;ROLLING_BACK/终态/未知
-     * plan=IllegalArgumentException(与无台账语义同族)。
+     * 零已提交变更(PENDING~BACKED_UP 段)=REJECTED 显式拒绝;平台计划 LOADING 按切换
+     * 是否在途分流——在途=REJECTED 显式拒绝(回退执行体是 supervisor 自动安全网,人工受理
+     * 会记成回退终态而排定的重启照常执行),悬挂(切换未实际发生)=VOIDED 作废放行(纯簿记,
+     * 同步完成);ROLLING_BACK/终态/未知 plan=IllegalArgumentException(与无台账语义同族)。
      */
     public RollbackReceipt manualRollbackPlan(String planId) {
         if (planId == null || planId.isEmpty()) {
@@ -819,6 +1277,34 @@ public class UpgradeOrchestrator {
             log.info("[升级编排] 单 plan 回退受理(状态损坏,保守处置转后台): " + planId);
             spawnBackgroundRollback(planId, () -> conservativeForCorrupt(planDir, cause));
             return new RollbackReceipt(planId, ReceiptState.ACCEPTED);
+        }
+        if (isLoadingPlatformPlan(plan)) {
+            synchronized (stateLock) {
+                QueuePlan fresh = reloadPlanForDecisionUnderLock(planId);
+                if (fresh == null) {
+                    return new RollbackReceipt(planId, ReceiptState.ACCEPTED);
+                }
+                if (switchInFlight.contains(planId)) {
+                    log.info("[升级编排] 单 plan 回退拒绝(平台切换在途,回退执行体=supervisor 自动安全网): "
+                            + planId);
+                    return new RollbackReceipt(planId, ReceiptState.REJECTED,
+                            PLATFORM_SWITCH_INITIATED_ROLLBACK_REASON);
+                }
+                if (isLoadingPlatformPlan(fresh)) {
+                    if (CoreVersions.current().equals(platformItemOf(fresh).getTargetVersion())) {
+                        log.info("[升级编排] 单 plan 回退拒绝(系统已运行目标版本,计划由启动判定收口): "
+                                + planId);
+                        return new RollbackReceipt(planId, ReceiptState.REJECTED,
+                                TARGET_VERSION_RUNNING_ROLLBACK_REASON);
+                    }
+                    // 悬挂(标记不在且版本未达=切换从未发起):零已提交变更,作废=纯簿记,放行队列
+                    log.info("[升级编排] 单 plan 回退作废悬挂平台计划(切换未实际发生): " + planId);
+                    cancelPlan(fresh, HANGING_PLATFORM_PLAN_VOID_REASON);
+                    return new RollbackReceipt(planId, ReceiptState.VOIDED,
+                            HANGING_PLATFORM_PLAN_VOID_REASON);
+                }
+                plan = fresh;   // 判定窗等已改写形态:按重装事实走后续既有分支(终态/回滚中=既有 IAE)
+            }
         }
         if (isRollbackEligible(plan.getState())) {
             ensureLedger(plan);   // 受理即建账(B0 同构)
@@ -840,7 +1326,9 @@ public class UpgradeOrchestrator {
     /**
      * 整队回退(D24 一键)——**异步受理口**:可回退态队首受理(建账+后台执行,整队语义
      * 内余队 PENDING→CANCELLED 留台账);零已提交变更队首→整队作废(纯簿记,受理线程
-     * 同步完成,回执 VOIDED);无活动计划→REJECTED;ROLLING_BACK→对称拒绝(与单 plan
+     * 同步完成,回执 VOIDED);无活动计划→REJECTED;队首为平台计划 LOADING 按切换是否
+     * 在途分流——在途=REJECTED 点名队首(与单 plan 入口同门,余队不波及),悬挂=整队作废
+     * (队首与余队 CANCELLED 留台账,回执 VOIDED 带原因);ROLLING_BACK→对称拒绝(与单 plan
      * 入口 IAE 同族)。回滚自身失败时余队冻结显式上报(不在未知基座上继续作废,证据保全)。
      */
     public RollbackReceipt manualRollbackAll() {
@@ -848,6 +1336,39 @@ public class UpgradeOrchestrator {
         if (head == null) {
             log.info("[升级编排] 整队回退: 无活动计划");
             return new RollbackReceipt(null, ReceiptState.REJECTED);
+        }
+        if (isLoadingPlatformPlan(head)) {
+            String headPlanId = head.getPlanId();
+            synchronized (stateLock) {
+                QueuePlan fresh = reloadPlanForDecisionUnderLock(headPlanId);
+                if (fresh == null) {
+                    return new RollbackReceipt(headPlanId, ReceiptState.REJECTED);
+                }
+                if (switchInFlight.contains(headPlanId)) {
+                    log.info("[升级编排] 整队回退拒绝(队首平台切换在途): " + headPlanId);
+                    return new RollbackReceipt(headPlanId, ReceiptState.REJECTED,
+                            "队首 " + headPlanId + " " + PLATFORM_SWITCH_INITIATED_ROLLBACK_REASON);
+                }
+                if (isLoadingPlatformPlan(fresh)) {
+                    if (CoreVersions.current().equals(platformItemOf(fresh).getTargetVersion())) {
+                        log.info("[升级编排] 整队回退拒绝(队首系统已运行目标版本,计划由启动判定收口): "
+                                + headPlanId);
+                        return new RollbackReceipt(headPlanId, ReceiptState.REJECTED,
+                                "队首 " + headPlanId + " " + TARGET_VERSION_RUNNING_ROLLBACK_REASON);
+                    }
+                    log.info("[升级编排] 整队回退作废悬挂平台计划队首(切换未实际发生): " + headPlanId);
+                    cancelPlan(fresh, HANGING_PLATFORM_PLAN_VOID_REASON);
+                    cancelRemainingPlans(headPlanId, HANGING_PLATFORM_PLAN_VOID_REASON);
+                    return new RollbackReceipt(headPlanId, ReceiptState.VOIDED,
+                            HANGING_PLATFORM_PLAN_VOID_REASON);
+                }
+                head = fresh;   // 形态已变:按重装事实走既有分支
+                if (TERMINAL_STATES.contains(head.getState())) {
+                    log.info("[升级编排] 整队回退拒绝(队首已由启动判定收口 " + head.getState()
+                            + "): " + headPlanId);
+                    return new RollbackReceipt(headPlanId, ReceiptState.REJECTED);
+                }
+            }
         }
         if (isRollbackEligible(head.getState())) {
             ensureLedger(head);

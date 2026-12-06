@@ -133,6 +133,63 @@ Add ECAT Core dependency to your plugin project:
 
 ---
 
+## Process supervision and self-upgrade (4.1.0)
+
+### Two run modes
+
+| Mode | Command | Supervision |
+|------|---------|-------------|
+| Bare core | `java -jar ecat-core.jar` | None — identical to pre-4.1.0 behavior |
+| Supervisor | `java -jar ecat-core.jar --supervisor` | A slim (~16 MB) supervisor JVM launches and watches the core JVM |
+
+Same jar either way; `--supervisor` selects the mode. Under supervision: automatic core restart on crash (backoff 1s/5s/15s), kill on hang (heartbeat every 10s; 60s without one counts as hung), and a three-strikes stop that waits for a human instead of restarting forever.
+
+### Starting in supervised mode
+
+The supervision logic is shell-agnostic; templates for the three shells live in `deploy/`:
+
+| Environment | Shell | Template |
+|------|----|------|
+| Linux production | systemd | `deploy/ecat-core.service` |
+| Windows (Win2003 / Win7+) | NSSM service | `deploy/win2003/nssm-install.bat` |
+| Background run | script | `deploy/start-supervisor.sh` |
+
+Core JVM options go in `core-java.opts` in the deployment root (one full option per line); the supervisor passes them to the core and refuses to start when the file is missing. Shell flag details (`AppExit 0 Exit`, `SuccessExitStatus=143 75`, …) are in [deploy/README.md §7](./deploy/README.md).
+
+### Upgrading the core itself
+
+Initiate from the admin console's group upgrade. Two preconditions: the core must run in supervised mode (nothing swaps the jar in bare mode), and platform packages (the core itself) must form a standalone batch, never mixed with integrations. The switch flow: download and verify the new jar → core exits → supervisor flips the "current jar" pointer → new core starts and is verified → done (a new supervisor implementation ships inside the new jar and takes effect on its next restart).
+
+### What happens on failure
+
+- **New core fails to start**: the supervisor automatically rolls back to the previous jar (no human step); the old core is told about the failed switch and voids the plan.
+- **Switch initiation fails** (download/verification failure, switch never sent): the plan is voided automatically on the spot.
+- **Manual rollback while a switch is in flight**: rejected explicitly on the queue page (prevents a ledger/actual-state split where the plan records a rolled-back terminal state while the scheduled restart still runs).
+- **Dangling plan** (switch never actually happened, e.g. the process died mid-initiation): can be voided manually on the queue page; a fresh upgrade can then be started.
+
+### Behavior worth knowing
+
+- **Supervisor exit codes**: 0 = intentional stop (three-strikes wait / core-requested shutdown), shell does not restart; 1 = supervisor fault, shell restarts; 75 = generational handover, shell force-restarts (new implementation loads from the new jar); 143 = clean SIGTERM stop.
+- **`ROLLBACK_BLOCKED`**: if rollback cannot even restore the installer jar (pointer writes keep failing), the supervisor logs this line and exits 0 to wait for a human — it never silently restarts on a bad pointer.
+- **`.corrupt-*` files**: when the pointer file is damaged, the bootstrap layer renames it to `<name>.corrupt-<timestamp>` before rewriting; operators clean these up as needed, the program never deletes them.
+- **Pointer file location**: `<deployment root>/.ecat-data/supervisor-pointer.properties` by default (current jar / previous jar / switch state); override with `-Decat.supervisor.pointer=<path>`. Do not hand-edit — edits must be pure ASCII (non-ASCII characters are read as mojibake and treated as corruption).
+- **Configurable properties** (system properties; defaults are production values, invalid values fail startup):
+
+| Property | Default | Meaning |
+|------|------|------|
+| `ecat.supervisor.hbStaleMs` | 60000 | Heartbeat staleness threshold (ms); past it the core is considered hung |
+| `ecat.supervisor.bootOkTimeoutMs` | 180000 | Timeout waiting for boot completion |
+| `ecat.supervisor.stopTimeoutMs` | 110000 | Upper bound for graceful-stop wait |
+| `ecat.supervisor.backoffMs` | 1000,5000,15000 | Crash-restart backoff table |
+| `ecat.supervisor.maxRestarts` | 3 | Three-strikes limit |
+| `ecat.supervisor.stableUptimeMs` | 600000 | Stable window: running this long resets the failure count |
+| `ecat.supervisor.rollbackRetryBackoffMs` | 1000,5000,15000 | Rollback retry backoff (exactly 3 entries) |
+| `ecat.sidecar.hbIntervalMs` | 10000 | Core heartbeat interval |
+
+Full property list and troubleshooting: [deploy/README.md §7](./deploy/README.md); design overview of the mechanism and protocol: [Supervisor/README.md](./src/main/java/com/ecat/core/Supervisor/README.md).
+
+---
+
 ## Plugin Development
 
 For detailed plugin development guide, please refer to: [**ECAT Integration Development Tutorial**](./doc/tutorial/README.md)

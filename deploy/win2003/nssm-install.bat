@@ -30,31 +30,42 @@ rem Zulu 8u242 win_i686 解包位置（zip 解包即用，无需安装器/注册
 set JAVA_EXE=C:\jre\bin\java.exe
 
 rem 部署根：默认取本脚本所在目录的上两级（deploy\win2003\ 之上），
-rem 即部署根布局 = ecat-core-3.0.0.jar + deploy\ + logs\ + .ecat-data\
+rem 即部署根布局 = ecat-core-4.1.0.jar + deploy\ + logs\ + .ecat-data\
 for %%I in ("%~dp0..\..") do set DEPLOY_ROOT=%%~fI
 
-set ECAT_JAR=%DEPLOY_ROOT%\ecat-core-3.0.0.jar
+set ECAT_JAR=%DEPLOY_ROOT%\ecat-core-4.1.0.jar
 set LOG_DIR=%DEPLOY_ROOT%\logs
 
-rem ---- JVM 配方：Edge+ADM 32 位（与 start-edge-adm.sh 同源，改动须两边同步）----
+rem ---- core JVM 配方：Edge+ADM 32 位（与 start-edge-adm.sh 同源，改动须两边同步）----
+rem supervisor 形态下 core 的 JVM 选项不放服务启动行（supervisor 薄壳只有 -Xmx16m -Xss256k），
+rem 由 supervisor 从 core-java.opts 逐行读取（AppEnvironmentExtra 指定路径，见下方安装步）。
+rem 本机 core-java.opts 必须含这份 Edge+ADM 配方（每行一个）：
+rem   -Xms768m -Xmx768m -XX:+UseG1GC -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=96m
+rem   -XX:MaxDirectMemorySize=64m -Xss512k -Dfile.encoding=UTF-8 -DLOG_DIR=<本机 LOG_DIR>
 rem 768m 定堆 = OS250+PG350+Redis80+堆768+非堆430 约 1.88GB 预算的堆份额；
 rem -Dfile.encoding=UTF-8 = 日志文件统一 UTF-8（2003 控制台 GBK 乱码仅是外观问题）
-set JVM_OPTS=-Xms768m -Xmx768m -XX:+UseG1GC -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=96m -XX:MaxDirectMemorySize=64m -Xss512k -Dfile.encoding=UTF-8
 
 if not exist "%NSSM_EXE%" goto nssm_missing
 if not exist "%JAVA_EXE%" goto jre_missing
 if not exist "%ECAT_JAR%" goto jar_missing
 
 echo [1/6] 安装服务 %SERVICE_NAME% ...
-"%NSSM_EXE%" install %SERVICE_NAME% "%JAVA_EXE%" "%JVM_OPTS% -DLOG_DIR=%LOG_DIR% -jar %ECAT_JAR%"
+rem 启动行 = supervisor 薄壳（-Xmx16m -Xss256k）；core 及其 JVM 选项（core-java.opts）由 supervisor 拉起
+"%NSSM_EXE%" install %SERVICE_NAME% "%JAVA_EXE%" "-Xmx16m -Xss256k -Dfile.encoding=UTF-8 -jar %ECAT_JAR% --supervisor"
 if errorlevel 1 goto fail
+
+echo [1b/6] core JVM 选项文件路径（supervisor 按行读取，缺文件拒绝启动 core）...
+"%NSSM_EXE%" set %SERVICE_NAME% AppEnvironmentExtra ECAT_CORE_JAVA_OPTS_FILE=%DEPLOY_ROOT%\core-java.opts
 
 echo [2/6] 工作目录 = 部署根（.ecat-data 相对路径约束）...
 "%NSSM_EXE%" set %SERVICE_NAME% AppDirectory %DEPLOY_ROOT%
 
 echo [3/6] 崩溃自动重启 + 开机自启 ...
-rem AppExit Default Restart = 任意退出码默认重启；手工 net stop 不受影响
+rem AppExit Default Restart = 非 0 退出码重启（管 supervisor 崩溃退 1 / 换代让位退 75）；手工 net stop 不受影响
 "%NSSM_EXE%" set %SERVICE_NAME% AppExit Default Restart
+rem AppExit 0 Exit 必须显式设：NSSM 默认对退出码 0 同样重拉——不设则三振等人工 / core 请求停机的
+rem exit(0) 会被立刻重拉，「等人工」语义在 Windows 壳下失效（Linux systemd 的 Restart=on-failure 天然不拉 0）
+"%NSSM_EXE%" set %SERVICE_NAME% AppExit 0 Exit
 rem 2003 无"延迟自启"（Vista 起才有），用普通自动启动
 "%NSSM_EXE%" set %SERVICE_NAME% Start SERVICE_AUTO_START
 

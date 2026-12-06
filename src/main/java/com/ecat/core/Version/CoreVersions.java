@@ -46,8 +46,8 @@ import com.ecat.core.Utils.LogFactory;
  *
  * <p>生产值来自 fat jar manifest 的 Implementation-Version 条目——打包期由 pom
  * {@code project.version} 写入,与 pom 单源零漂移:升版本只改 pom,本类零改动。
- * 以 {@link EcatCore} 为 manifest 载体类取包元数据:它是 Main-Class、只在 core
- * 主 jar 出现一次,取包无重复类加载歧义。
+ * 以 {@link EcatCore} 为 manifest 载体类取包元数据:EcatCore 只在 core 主 jar
+ * 出现一次,取包无重复类加载歧义(jar 入口已换零依赖的 EcatLauncher,载体类选择与入口无关)。
  * IDE 从 {@code target/classes} 显式带 {@code -dev} 调试时,开发版本源读取同模块
  * pom.xml;这是受控开发形态,不是生产兜底。</p>
  *

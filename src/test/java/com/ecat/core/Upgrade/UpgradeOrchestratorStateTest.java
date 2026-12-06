@@ -10,14 +10,20 @@ import com.ecat.core.Integration.IntegrationBase;
 import com.ecat.core.Integration.IntegrationManager;
 import com.ecat.core.Integration.IntegrationRegistry;
 import com.ecat.core.Upgrade.QueuePlan.PlanState;
+import com.ecat.core.Supervision.CoreSidecar;
+import com.ecat.core.Supervision.CoreSidecarTestAccess;
 import com.ecat.core.Utils.YamlAtomicFileWriter;
 import com.ecat.core.Version.CoreVersionsTestAccess;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.io.PrintStream;
 import java.util.Collections;
+import java.util.List;
 import java.util.LinkedHashSet;
 
-import org.junit.After;
-import org.junit.Before;
+import org.junit.After;import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -27,6 +33,7 @@ import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,15 +43,22 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -101,6 +115,11 @@ public class UpgradeOrchestratorStateTest {
     private InstallationLedgerStore ledgerStore;
     private BackupService backupService;
     private UpgradeOrchestrator orchestrator;
+
+    /** 受护形态夹具(B1/B5 平台分支判定依据):经 CoreSidecar.start 登记 current */
+    private CoreSidecar sidecarUnderTest;
+    private PipedOutputStream sidecarControlWriter;
+    private final ByteArrayOutputStream sidecarWire = new ByteArrayOutputStream(64 * 1024);
 
     @Before
     public void setUp() throws IOException {
@@ -160,9 +179,17 @@ public class UpgradeOrchestratorStateTest {
     }
 
     @After
-    public void tearDown() {
+    public void tearDown() throws Exception {
         System.setProperty("user.home", originalUserHome);
         CoreVersionsTestAccess.injectSource(originalVersionSource);
+        if (sidecarUnderTest != null) {
+            CoreSidecarTestAccess.stop(sidecarUnderTest);
+            sidecarUnderTest = null;
+        }
+        if (sidecarControlWriter != null) {
+            sidecarControlWriter.close();
+            sidecarControlWriter = null;
+        }
     }
 
     // ==================== T5 无队列零差异(回归) ====================
@@ -180,25 +207,90 @@ public class UpgradeOrchestratorStateTest {
         assertFalse("队列目录不存在时两阶段直通不应创建它", Files.exists(queueRoot));
     }
 
-    // ==================== T9 core 坐标守卫 ====================
+    // ==================== T9 平台条目 B1 门 ====================
 
-    /** manifest 目标=core 自身坐标 → B1 败=整队作废(CANCELLED 良性终态),消息含发车纪律指引;零变更零提交 */
+    /** manifest 目标=core 自身坐标且非受护形态 → B1 拒绝=整队作废(CANCELLED 良性终态);零变更零提交 */
     @Test
-    public void coreCoordinate_b1Failure_voidedWithDispatchGuidance() throws IOException {
-        JSONObject file = fixtureFileJson("ecat-core", ACTUAL_CORE, "x");
-        JSONObject item = baseItem("com.ecat", "ecat-core", "9.9.9", ACTUAL_CORE);
-        item.put("files", new ArrayList<>(Arrays.asList(file)));
+    public void coreCoordinate_notSupervised_b1Failure_voided() throws IOException {
+        JSONObject item = platformItem(ACTUAL_CORE, "9.9.9", 1);
         enqueuePlan("plan-core", "2026-10-01T08:30:00Z", item);
 
         orchestrator.runPreLoadPhase();
 
-        assertEquals("B1 败=整队作废(良性终态,不停队)", PlanState.CANCELLED,
+        assertEquals("非受护形态 B1 拒绝=整队作废(良性终态,不停队)", PlanState.CANCELLED,
                 loadPlan("plan-core").getState());
-        assertTrue("消息应含发车纪律指引: " + loadPlan("plan-core").getError(),
-                loadPlan("plan-core").getError().contains("发车"));
+        assertTrue("拒绝原因应写明需要 supervisor: " + loadPlan("plan-core").getError(),
+                loadPlan("plan-core").getError().contains("supervisor"));
         assertTrue("作废原因应标注前提复验失败",
                 loadPlan("plan-core").getError().contains("前提复验失败"));
         verify(managerMock, never()).updateIntegrationsConfig(any());
+    }
+
+    /** 受护形态:目标>当前+ABI 声明在 → B1 过 → 平台条目跳过 yml 面直达 LOADING(提交面=supervisor 翻指针) */
+    @Test
+    public void platformPlan_supervised_passesB1ToLoading_thenCompletesWhenVersionMatches() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+
+            rebuildOrchestrator().runPreLoadPhase();
+
+            assertEquals("受护+版本升级合法 → LOADING(判定窗=切换后新核)", PlanState.LOADING,
+                    loadPlan("plan-core").getState());
+            assertNull("平台条目不写 integrations.yml", readYmlEntry("com.ecat:ecat-core"));
+
+            // 新核接管形态:版本源=目标版本 → B5 平台判定 COMPLETE
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("当前核版本==目标 → COMPLETE(新核自判)", PlanState.COMPLETE,
+                    loadPlan("plan-core").getState());
+            assertEquals(InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getResult());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 受护但目标<=当前:降级与同版本空操作都在 B1 拒绝 */
+    @Test
+    public void platformPlan_downgradeOrSameVersion_rejected() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-down", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "3.9.9", 1));
+            enqueuePlan("plan-same", "2026-10-01T08:31:00Z",
+                    platformItem(ACTUAL_CORE, ACTUAL_CORE, 1));
+
+            rebuildOrchestrator().runPreLoadPhase();
+
+            assertTrue("降级应被拒: " + loadPlan("plan-down").getError(),
+                    loadPlan("plan-down").getError().contains("禁降级"));
+            assertEquals("同版本计划作为余队随整队作废(队首语义,不带自身判据文案)",
+                    PlanState.CANCELLED, loadPlan("plan-same").getState());
+            assertEquals(PlanState.CANCELLED, loadPlan("plan-down").getState());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 受护但目标 jar 未声明 Ecat-Supervisor-Abi → 视为不兼容,拒绝 */
+    @Test
+    public void platformPlan_missingAbiAttribute_rejectedAsIncompatible() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-noabi", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", null));
+
+            rebuildOrchestrator().runPreLoadPhase();
+
+            assertTrue("缺 ABI 声明应拒: " + loadPlan("plan-noabi").getError(),
+                    loadPlan("plan-noabi").getError().contains("Ecat-Supervisor-Abi"));
+            assertEquals(PlanState.CANCELLED, loadPlan("plan-noabi").getState());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
     }
 
     // ==================== T4 多任务串行+首败停队 ====================
@@ -609,6 +701,344 @@ public class UpgradeOrchestratorStateTest {
         }
     }
 
+    // ==================== 平台计划 LOADING 人工回退门(账实一致) ====================
+
+    /**
+     * 平台计划切换在途(发起段已置标记)人工回退=显式拒绝:平台计划的回退执行体只有
+     * supervisor(新核启动失败自动翻回 previous),「快照还原」式人工回退触不到换核面
+     * ——受理会把计划记成回退终态而排定的重启照常执行,账实分裂。拒绝不改状态、
+     * 不起后台回退、台账不动;整队回退同门拒绝并点名队首;拒绝后判定窗照常收敛。
+     */
+    @Test
+    public void platformPlan_loading_manualRollbackRejected_accountStaysWithPlannedSwitch()
+            throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            enqueuePlan("plan-next", "2026-10-01T08:31:00Z", validUpgradeItem());
+            UpgradeOrchestrator orchestrator = rebuildOrchestrator();
+            orchestrator.runPreLoadPhase();
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+            orchestrator.markSwitchInFlight("plan-core");   // 发起段置位(与 switchToCore 同一生产入口)
+
+            UpgradeOrchestrator.RollbackReceipt receipt = orchestrator.manualRollbackPlan("plan-core");
+
+            assertEquals("平台切换在途 → 单 plan 回退显式拒绝",
+                    UpgradeOrchestrator.ReceiptState.REJECTED, receipt.getState());
+            assertEquals("拒绝原因随回执透出(队列页可见)",
+                    "平台切换已发起，无法人工回退；新核启动失败时系统会自动回退到升级前版本",
+                    receipt.getReason());
+            assertEquals("拒绝不改计划状态(切换窗语义原样)", PlanState.LOADING,
+                    loadPlan("plan-core").getState());
+            verify(backupService, never()).restoreProgramFace(anyString());
+            verify(backupService, never()).restoreBackups(anyString());
+            assertEquals("台账不建回退账(保持 RUNNING)", InstallationLedgerStore.PlanResult.RUNNING,
+                    ledgerStore.read("plan-core").get().getResult());
+
+            UpgradeOrchestrator.RollbackReceipt allReceipt = orchestrator.manualRollbackAll();
+            assertEquals("队首平台切换在途 → 整队回退显式拒绝",
+                    UpgradeOrchestrator.ReceiptState.REJECTED, allReceipt.getState());
+            assertEquals("整队拒绝点名队首", "plan-core", allReceipt.getPlanId());
+            assertEquals("整队拒绝不波及队首", PlanState.LOADING, loadPlan("plan-core").getState());
+            assertEquals("整队拒绝不波及余队", PlanState.PENDING, loadPlan("plan-next").getState());
+
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals("拒绝后判定窗照常收敛 COMPLETE(升级链未受拒绝影响)", PlanState.COMPLETE,
+                    loadPlan("plan-core").getState());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /**
+     * 平台计划切换发起前的零已提交变更段维持既有拒绝语义:单 plan 入口 REJECTED
+     * (无平台专属文案)、整队入口 VOIDED(纯簿记作废),与集成计划同门。
+     */
+    @Test
+    public void platformPlan_preSwitchStates_keepExistingRejectionSemantics() throws Exception {
+        enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+        enqueuePlan("plan-next", "2026-10-01T08:31:00Z", platformItem(ACTUAL_CORE, "5.1.0", 1));
+
+        assertEquals("PENDING 平台计划单 plan 回退=既有零已提交变更拒绝",
+                UpgradeOrchestrator.ReceiptState.REJECTED,
+                rebuildOrchestrator().manualRollbackPlan("plan-core").getState());
+        assertEquals(PlanState.PENDING, loadPlan("plan-core").getState());
+
+        UpgradeOrchestrator.RollbackReceipt allReceipt = rebuildOrchestrator().manualRollbackAll();
+        assertEquals("PENDING 队首整队回退=既有 VOIDED 语义",
+                UpgradeOrchestrator.ReceiptState.VOIDED, allReceipt.getState());
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-core").getState());
+        assertEquals(PlanState.CANCELLED, loadPlan("plan-next").getState());
+    }
+
+    /**
+     * 平台计划悬挂形态(队列链把 PENDING 推成 LOADING,切换从未发起):人工回退=作废放行
+     * ——计划 CANCELLED 留台账(state.yml error 同步),不触恢复面,下一轮 boot 队列推进
+     * 到后继计划(修前一律拒绝,悬挂计划永冻队列)。
+     */
+    @Test
+    public void platformPlan_hangingLoading_manualRollbackVoidsAndUnblocksQueue() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            enqueuePlan("plan-next", "2026-10-01T08:31:00Z", validUpgradeItem());
+            rebuildOrchestrator().runPreLoadPhase();   // 队列链推 plan-core 到 LOADING(无 SWITCH)
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+
+            UpgradeOrchestrator.RollbackReceipt receipt =
+                    rebuildOrchestrator().manualRollbackPlan("plan-core");
+
+            assertEquals("悬挂平台计划人工回退=作废受理",
+                    UpgradeOrchestrator.ReceiptState.VOIDED, receipt.getState());
+            assertEquals("作废原因随回执透出",
+                    "切换未实际发生（系统仍在升级前版本），计划已作废；可重新发起平台升级",
+                    receipt.getReason());
+            assertEquals("计划置作废终态", PlanState.CANCELLED, loadPlan("plan-core").getState());
+            assertTrue("作废原因进 state.yml", loadPlan("plan-core").getError().contains("切换未实际发生"));
+            assertEquals("台账同步作废终态", InstallationLedgerStore.PlanResult.CANCELLED,
+                    ledgerStore.read("plan-core").get().getResult());
+            verify(backupService, never()).restoreProgramFace(anyString());
+            verify(backupService, never()).restoreBackups(anyString());
+
+            rebuildOrchestrator().runPreLoadPhase();   // 下一轮 boot:良性终态出清,推进后继计划
+            assertEquals("作废放行:后继计划获得推进", PlanState.LOADING,
+                    loadPlan("plan-next").getState());
+            assertEquals("已作废计划保持终态不复活", PlanState.CANCELLED,
+                    loadPlan("plan-core").getState());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 整队回退遇悬挂平台计划队首:同门作废——队首与余队全部 CANCELLED 留台账,回执 VOIDED 带原因。 */
+    @Test
+    public void platformPlan_hangingLoading_rollbackAllVoidsWholeQueue() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            enqueuePlan("plan-next", "2026-10-01T08:31:00Z", validUpgradeItem());
+            rebuildOrchestrator().runPreLoadPhase();   // plan-core → LOADING(无 SWITCH,悬挂)
+
+            UpgradeOrchestrator.RollbackReceipt receipt = rebuildOrchestrator().manualRollbackAll();
+
+            assertEquals("队首悬挂平台计划 → 整队作废受理",
+                    UpgradeOrchestrator.ReceiptState.VOIDED, receipt.getState());
+            assertEquals("回执点名队首", "plan-core", receipt.getPlanId());
+            assertEquals("切换未实际发生（系统仍在升级前版本），计划已作废；可重新发起平台升级",
+                    receipt.getReason());
+            assertEquals(PlanState.CANCELLED, loadPlan("plan-core").getState());
+            assertEquals("余队随整队作废(与零已提交变更队首语义一致)", PlanState.CANCELLED,
+                    loadPlan("plan-next").getState());
+            assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                    ledgerStore.read("plan-core").get().getResult());
+            assertEquals(InstallationLedgerStore.PlanResult.CANCELLED,
+                    ledgerStore.read("plan-next").get().getResult());
+            verify(backupService, never()).restoreProgramFace(anyString());
+            verify(backupService, never()).restoreBackups(anyString());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /**
+     * 新核形态(运行版本==目标版本,启动判定窗尚未收口):作废请求被拒——收口归判定窗,
+     * 人工不抢;随后判定窗照常 COMPLETE+台账 SUCCESS,不存在把成功升级记成 CANCELLED 的
+     * 「系统仍在升级前版本」错账(复核 Q2)。
+     */
+    @Test
+    public void platformPlan_targetVersionRunning_voidRejected_judgmentCompletes() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");   // 新核已接管,判定窗未开
+
+            UpgradeOrchestrator.RollbackReceipt receipt =
+                    rebuildOrchestrator().manualRollbackPlan("plan-core");
+
+            assertEquals("运行版本已达目标 → 作废被拒(判定窗收口)",
+                    UpgradeOrchestrator.ReceiptState.REJECTED, receipt.getState());
+            assertEquals("系统已运行目标版本，计划由启动判定收口，不可作废",
+                    receipt.getReason());
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+            assertFalse(ledgerStore.read("plan-core").get().isTerminal());
+
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals("判定窗照常收口 COMPLETE", PlanState.COMPLETE,
+                    loadPlan("plan-core").getState());
+            assertEquals("台账 SUCCESS(升级成功不被错记作废)",
+                    InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getResult());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 整队入口同门:运行版本==目标 → 整队作废被拒(点名队首),判定窗照常收口。 */
+    @Test
+    public void platformPlan_targetVersionRunning_rollbackAllRejected_judgmentCompletes()
+            throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            enqueuePlan("plan-next", "2026-10-01T08:31:00Z", validUpgradeItem());
+            rebuildOrchestrator().runPreLoadPhase();
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+
+            UpgradeOrchestrator.RollbackReceipt receipt = rebuildOrchestrator().manualRollbackAll();
+
+            assertEquals("运行版本已达目标 → 整队作废被拒",
+                    UpgradeOrchestrator.ReceiptState.REJECTED, receipt.getState());
+            assertEquals("回执点名队首", "plan-core", receipt.getPlanId());
+            assertEquals("队首 plan-core 系统已运行目标版本，计划由启动判定收口，不可作废",
+                    receipt.getReason());
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+            assertEquals("余队不受波及", PlanState.PENDING, loadPlan("plan-next").getState());
+
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals(PlanState.COMPLETE, loadPlan("plan-core").getState());
+            assertEquals(InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getResult());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /**
+     * 陈旧实例防翻账(复核 Q6):作废请求先锁外装载(LOADING),判定窗随后写 COMPLETE+SUCCESS,
+     * 请求再进锁——以锁内重装的事实判定,COMPLETE 不被翻成 CANCELLED(终态按既有 IAE 语义)。
+     * 确定性:作废线程停在锁入口(状态 BLOCKED=已过锁外装载)后,主线程才跑判定窗。
+     */
+    @Test
+    public void platformPlan_voidReloadsUnderLock_notFlippingCompletedPlan() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            UpgradeOrchestrator orchestrator = rebuildOrchestrator();
+            rewriteState("plan-core", PlanState.LOADING);
+            rebuildOrchestrator().runPreLoadPhase();   // B0 拾取建账+悬挂续推(不涉切换,判定窗有账可收)
+            FutureTask<UpgradeOrchestrator.RollbackReceipt> voidCall =
+                    new FutureTask<>(() -> orchestrator.manualRollbackPlan("plan-core"));
+            Thread voidThread = new Thread(voidCall, "manual-rollback-q6");
+
+            synchronized (stateLockOf(orchestrator)) {
+                voidThread.start();
+                awaitThreadBlocked(voidThread);   // 已过锁外装载,停在锁入口
+                CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+                rebuildOrchestrator().runPostLoadPhase();   // 判定窗收口(另一实例,零锁争用)
+            }
+            try {
+                voidCall.get(5, TimeUnit.SECONDS);
+                fail("重装后计划已终态:按既有终态 IAE 语义拒绝");
+            } catch (ExecutionException expected) {
+                assertTrue("终态拒绝语义: " + expected.getCause(),
+                        expected.getCause() instanceof IllegalArgumentException
+                                && expected.getCause().getMessage().contains("终态"));
+            }
+
+            assertEquals("COMPLETE 不被作废请求翻掉", PlanState.COMPLETE,
+                    loadPlan("plan-core").getState());
+            assertEquals("台账保持 SUCCESS",
+                    InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getResult());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /**
+     * 执行体重验同口径:受理后执行前系统已达目标版本(判定窗未收口)→ 执行体不作废,
+     * 留给判定窗收口 COMPLETE(与悬挂作废分流共用同一谓词)。
+     */
+    @Test
+    public void executorRecheck_skipsVoidWhenTargetVersionRunning() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+            UpgradeOrchestrator orchestrator = rebuildOrchestrator();
+            rewriteState("plan-core", PlanState.PROGRAM_UPGRADING);
+
+            Thread worker;
+            synchronized (stateLockOf(orchestrator)) {
+                assertEquals(UpgradeOrchestrator.ReceiptState.ACCEPTED,
+                        orchestrator.manualRollbackPlan("plan-core").getState());
+                rewriteState("plan-core", PlanState.LOADING);
+                CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+                worker = rollbackThreadOf("upgrade-rollback-plan-core");
+            }
+            worker.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse("回退线程应在 5s 内走完重验", worker.isAlive());
+
+            assertEquals("目标版本运行中 → 执行体不作废,留判定窗收口", PlanState.LOADING,
+                    loadPlan("plan-core").getState());
+            verify(backupService, never()).restoreProgramFace(anyString());
+
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals(PlanState.COMPLETE, loadPlan("plan-core").getState());
+            assertEquals(InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getResult());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /**
+     * 执行体重验同门(受理/执行交错窗):受理时计划还在提交段可回退态(PROGRAM_UPGRADING),
+     * 回退线程被单锁挡在重验之前,主线程锁内把计划推到 LOADING(无在途标记=悬挂),放行后
+     * 执行体按悬挂收口——作废放行,不跑「快照还原」式回滚。
+     */
+    @Test
+    public void executorRecheck_voidsHangingLoadingPlatformPlanOnAcceptanceExecutionInterleave()
+            throws Exception {
+        enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+        UpgradeOrchestrator orchestrator = rebuildOrchestrator();
+        rewriteState("plan-core", PlanState.PROGRAM_UPGRADING);
+
+        Thread worker;
+        synchronized (stateLockOf(orchestrator)) {
+            assertEquals("提交段瞬态受理=既有语义(平台门只分流 LOADING)",
+                    UpgradeOrchestrator.ReceiptState.ACCEPTED,
+                    orchestrator.manualRollbackPlan("plan-core").getState());
+            rewriteState("plan-core", PlanState.LOADING);
+            worker = rollbackThreadOf("upgrade-rollback-plan-core");
+        }
+        worker.join(TimeUnit.SECONDS.toMillis(5));   // join=确定性完成栅栏(重验已走完)
+        assertFalse("回退线程应在 5s 内走完重验", worker.isAlive());
+
+        assertEquals("执行体重验按悬挂作废收口", PlanState.CANCELLED, loadPlan("plan-core").getState());
+        verify(backupService, never()).restoreProgramFace(anyString());
+        verify(backupService, never()).restoreBackups(anyString());
+        assertEquals("台账作废终态", InstallationLedgerStore.PlanResult.CANCELLED,
+                ledgerStore.read("plan-core").get().getResult());
+    }
+
+    /**
+     * 交错窗(发起先到):主线程持单锁模拟发起段关键节(置在途标记),回退受理线程被挡在
+     * 标记判定之前,放行后读到标记在 → 拒绝,计划原样(监视器交接保证判定必读置位后的标记)。
+     */
+    @Test
+    public void voidDecision_seesInFlightMarkerSetUnderStateLock() throws Exception {
+        enqueuePlan("plan-core", "2026-10-01T08:30:00Z", platformItem(ACTUAL_CORE, "5.0.0", 1));
+        UpgradeOrchestrator orchestrator = rebuildOrchestrator();
+        rewriteState("plan-core", PlanState.LOADING);
+        ArrayBlockingQueue<UpgradeOrchestrator.RollbackReceipt> receipts =
+                new ArrayBlockingQueue<>(1);
+
+        synchronized (stateLockOf(orchestrator)) {
+            new Thread(() -> receipts.add(orchestrator.manualRollbackPlan("plan-core")),
+                    "manual-rollback-test").start();
+            orchestrator.markSwitchInFlight("plan-core");   // 发起段先到(同一锁内置位)
+        }
+        UpgradeOrchestrator.RollbackReceipt receipt = receipts.poll(5, TimeUnit.SECONDS);
+
+        assertNotNull("受理线程应在 5s 内返回回执", receipt);
+        assertEquals("发起先到 → 作废被拒", UpgradeOrchestrator.ReceiptState.REJECTED,
+                receipt.getState());
+        assertEquals("拒绝不改计划状态", PlanState.LOADING, loadPlan("plan-core").getState());
+    }
+
     // ==================== T8 B3 单批原子提交 ====================
 
     /** 双 item manifest:updateIntegrationsConfig 恰两次(B3 全批一次+B6 清理一次,非逐坐标分写) */
@@ -808,12 +1238,294 @@ public class UpgradeOrchestratorStateTest {
                 PlanState.COMPLETE, loadPlan("plan-a").getState());
     }
 
+    // ==================== B5 平台判定(CONTEXT 回退告知) ====================
+
+    /** 切换回退告知(CONTEXT lastSwitch=FAILED)对上 LOADING 平台计划 → ROLLED_BACK 终态+告知一次性消费 */
+    @Test
+    public void platformJudge_failedSwitchContext_voidsAsRolledBackAndConsumesContext() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+
+            // supervisor 回退后起旧核(即本进程),经 stdin 告知「上次切换失败」
+            sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-core\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            sidecarControlWriter.flush();
+            await().atMost(2, TimeUnit.SECONDS).until(() -> started.lastContext() != null);
+
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("回退告知对上 → 回退终态(系统确已回到旧核)", PlanState.ROLLED_BACK,
+                    loadPlan("plan-core").getState());
+            assertEquals(InstallationLedgerStore.PlanResult.ROLLED_BACK,
+                    ledgerStore.read("plan-core").get().getResult());
+            assertTrue("收场原因应写明 supervisor 回退: " + loadPlan("plan-core").getError(),
+                    loadPlan("plan-core").getError().contains("supervisor"));
+            assertNull("回退告知应被一次性消费", started.lastContext());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 当前版本<目标且无告知 → 保持活动(悬挂 warn),不猜测终态 */
+    @Test
+    public void platformJudge_belowTargetWithoutContext_staysActive() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("版本未达且无告知 → 悬挂(保持 LOADING,待人工或下次切换)", PlanState.LOADING,
+                    loadPlan("plan-core").getState());
+            assertFalse("台账保持 RUNNING(非终态)", ledgerStore.read("plan-core").get().isTerminal());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 告知的 planId 对不上 LOADING 计划 → 不误作废;告知仍消费(防陈旧告知被后续计划误认领) */
+    @Test
+    public void platformJudge_contextForOtherPlan_notMisapplied() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+
+            sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-other\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            sidecarControlWriter.flush();
+            await().atMost(2, TimeUnit.SECONDS).until(() -> started.lastContext() != null);
+
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("别人家的回退告知不得作废本计划", PlanState.LOADING,
+                    loadPlan("plan-core").getState());
+            assertNull("陈旧告知消费掉,防后续计划误认领", started.lastContext());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 新核先标 COMPLETE、事后回退——告知按计划号对上 COMPLETE 平台计划 → 改判 ROLLED_BACK */
+    @Test
+    public void platformJudge_failedContextAfterComplete_retroClassifyRolledBack() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+
+            // 新核接管：B5 平台判定先标 COMPLETE（回退发生在判定窗之后）
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals(PlanState.COMPLETE, loadPlan("plan-core").getState());
+
+            // 之后系统回退到旧核，supervisor 补发失败告知（留存计划号对账）
+            sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-core\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            sidecarControlWriter.flush();
+            await().atMost(2, TimeUnit.SECONDS).until(() -> started.lastContext() != null);
+
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("COMPLETE 的平台计划按计划号改判 ROLLED_BACK（台账成功≠系统在新版）",
+                    PlanState.ROLLED_BACK, loadPlan("plan-core").getState());
+            assertTrue("改判原因应写明 supervisor 回退: " + loadPlan("plan-core").getError(),
+                    loadPlan("plan-core").getError().contains("supervisor"));
+            // 台账必须跟实况：result 改判 ROLLED_BACK，原 SUCCESS 进审计字段（不是留在 SUCCESS）
+            InstallationLedgerStore.Ledger amended = ledgerStore.read("plan-core").get();
+            assertEquals("台账 result 必须改判", InstallationLedgerStore.PlanResult.ROLLED_BACK,
+                    amended.getResult());
+            assertEquals("原 SUCCESS 必须留审计痕迹", InstallationLedgerStore.PlanResult.SUCCESS,
+                    amended.getPreviousResult());
+            assertTrue("改判原因必须入账: " + amended.getAmendReason(),
+                    amended.getAmendReason() != null && amended.getAmendReason().contains("supervisor"));
+            assertNull("告知一次性消费", started.lastContext());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 准入幂等只指「不重复置态」，不免检：已 LOADING 的悬挂计划同样要过禁降级/混批/sha/ABI——
+     *  LOADING 可悬挂多日，期间核版本与盘面都会变。 */
+    @Test
+    public void gateRechecksLoadingPlansInsteadOfSkipping() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().beginPlatformSwitch("plan-core");
+            assertEquals(PlanState.LOADING, loadPlan("plan-core").getState());
+
+            // 悬挂期间目标被换成降级包：计划条目与暂存 jar 一并改到 3.9.9（sha 一致、
+            // manifest 版本一致——排除其他判据，让拒绝原因只能是禁降级）
+            JSONObject downgraded = platformItem(ACTUAL_CORE, "3.9.9", 1);
+            rewritePlanManifest("plan-core", downgraded);
+
+            List<String> failures = rebuildOrchestrator().admitPlatformSwitchOrVoid("plan-core");
+
+            assertFalse("LOADING 计划不得免检：降级目标必须被拒", failures.isEmpty());
+            assertTrue("拒绝原因应写明禁降级: " + failures, failures.get(0).contains("禁降级"));
+            assertEquals("不过门 → 计划作废", PlanState.CANCELLED, loadPlan("plan-core").getState());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 台账受控改判只认 SUCCESS：RUNNING 计划误用改判入口必须显式拒绝（不静默当 finish 用）。 */
+    @Test
+    public void ledgerAmendRejectsNonSuccessResult() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().beginPlatformSwitch("plan-core");
+            assertTrue("台账在建（RUNNING）", ledgerStore.read("plan-core").isPresent());
+
+            try {
+                ledgerStore.amendCompleteToRolledBack("plan-core", "误用改判");
+                fail("非 SUCCESS 台账必须拒绝改判");
+            } catch (IllegalStateException e) {
+                assertTrue(e.getMessage().contains("仅限 SUCCESS"));
+            }
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 告知计划号对不上 COMPLETE 计划（未知计划）→ 忽略不抛、状态不变 */
+    @Test
+    public void platformJudge_failedContextUnknownPlan_ignoredWithoutThrow() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals(PlanState.COMPLETE, loadPlan("plan-core").getState());
+
+            sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-other\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            sidecarControlWriter.flush();
+            await().atMost(2, TimeUnit.SECONDS).until(() -> started.lastContext() != null);
+
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("别人家的告知不得改判本计划", PlanState.COMPLETE,
+                    loadPlan("plan-core").getState());
+            assertNull(started.lastContext());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** B1 拒绝混批——平台件与集成件同批 = 整计划作废，原因写明「平台件须单独成批」 */
+    @Test
+    public void b1_rejectsMixedPlatformAndIntegrationBatch() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-mixed", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1), validUpgradeItem());
+
+            rebuildOrchestrator().runPreLoadPhase();
+
+            assertEquals("混批必须被 B1 整计划拒绝", PlanState.CANCELLED,
+                    loadPlan("plan-mixed").getState());
+            assertTrue("原因必须写明平台件单独成批: " + loadPlan("plan-mixed").getError(),
+                    loadPlan("plan-mixed").getError().contains("单独成批"));
+            verify(managerMock, never()).updateIntegrationsConfig(any());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
+    /** 补链：计划先经 beginPlatformSwitch 置 LOADING（switchToCore 执行路径，不经 B0 队列），
+     *  判定窗按 LOADING 语义消费回退告知收敛（先 LOADING 再进入切换链的完整闭环）。 */
+    @Test
+    public void planSetLoadingByBeginPlatformSwitch_judgedInPostLoadWindow() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+
+            rebuildOrchestrator().beginPlatformSwitch("plan-core");
+            assertEquals("执行前置写：计划直接置 LOADING", PlanState.LOADING,
+                    loadPlan("plan-core").getState());
+            assertTrue("台账已在切换前建账", ledgerStore.read("plan-core").isPresent());
+
+            sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-core\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            sidecarControlWriter.flush();
+            await().atMost(2, TimeUnit.SECONDS).until(() -> started.lastContext() != null);
+
+            rebuildOrchestrator().runPostLoadPhase();
+
+            assertEquals("切换失败的回退告知在判定窗收敛为回退终态", PlanState.ROLLED_BACK,
+                    loadPlan("plan-core").getState());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
+    }
+
     // ==================== 夹具与辅助 ====================
+
+    /** 整体替换计划 manifest 的 items（构造「入队后被外力改动」的形态）。 */
+    private void rewritePlanManifest(String planId, JSONObject... items) throws IOException {
+        Path manifestPath = queueRoot.resolve(planId).resolve("manifest.json");
+        JSONObject manifest = JSONObject.parseObject(
+                new String(Files.readAllBytes(manifestPath), StandardCharsets.UTF_8));
+        manifest.put("items", new ArrayList<>(Arrays.asList(items)));
+        Files.write(manifestPath, manifest.toJSONString().getBytes(StandardCharsets.UTF_8));
+    }
 
     private UpgradeOrchestrator rebuildOrchestrator() {
         // 单测内的「重启」=新实例+同盘面(确定性,零真实进程杀)
         return new UpgradeOrchestrator(coreMock, queueRoot, snapshotRoot,
                 integrationsYml, configEntriesRoot, integrationsItemDir, backupService, ledgerStore);
+    }
+
+    /** 取编排器单锁(类契约:判定窗与回滚执行体以它串行化;测试用它构造确定性交错) */
+    private static Object stateLockOf(UpgradeOrchestrator orchestrator) {
+        try {
+            Field lock = UpgradeOrchestrator.class.getDeclaredField("stateLock");
+            lock.setAccessible(true);
+            return lock.get(orchestrator);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("stateLock 取用失败(单锁契约改名须同步测试缝)", e);
+        }
+    }
+
+    /** 按名取回退执行体线程(命名线程可归属纪律);未在跑=AssertionError 显形 */
+    private static Thread rollbackThreadOf(String name) {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (name.equals(thread.getName())) {
+                return thread;
+            }
+        }
+        throw new AssertionError("回退执行体线程未在跑: " + name);
+    }
+
+    /** 等线程停在监视器入口(状态 BLOCKED=已执行完锁外装载段);条件到达式轮询,非 sleep 猜测。 */
+    private static void awaitThreadBlocked(Thread thread) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadlineNanos) {
+            if (thread.getState() == Thread.State.BLOCKED) {
+                return;
+            }
+            LockSupport.parkNanos(1_000_000);
+        }
+        fail("线程 5s 内未停在监视器入口: state=" + thread.getState());
     }
 
     /**
@@ -1012,5 +1724,115 @@ public class UpgradeOrchestratorStateTest {
             }
         }
         throw new AssertionError("步骤不存在: " + name);
+    }
+
+    /**
+     * 受护形态注册(CoreSidecar.start 登记 current,B1/B5 平台分支据此走受护路径):
+     * 协议输出入内存汇,控制通道保持打开(不产生 EOF 副作用),@After 统一收口。
+     */
+    private CoreSidecar registerSidecar(String abi) throws Exception {
+        if (sidecarUnderTest != null) {
+            CoreSidecarTestAccess.stop(sidecarUnderTest);
+        }
+        Map<String, String> env = new LinkedHashMap<>();
+        env.put("ECAT_SUPERVISOR", "1");
+        env.put("ECAT_RUN_ID", "run-orchestrator");
+        if (abi != null) {
+            env.put("ECAT_SUPERVISOR_ABI", abi);
+        }
+        if (sidecarControlWriter != null) {
+            sidecarControlWriter.close();
+        }
+        sidecarControlWriter = new PipedOutputStream();
+        PipedInputStream controlIn = new PipedInputStream(sidecarControlWriter, 4096);
+        sidecarUnderTest = CoreSidecar.start(env,
+                new PrintStream(sidecarWire, true, "UTF-8"), controlIn, 60_000);
+        return sidecarUnderTest;
+    }
+
+    /** 平台条目夹具:目标核 jar(manifest 带 Implementation-Version 与可选 Ecat-Supervisor-Abi)+实算 sha256 */
+    private JSONObject platformItem(String installedVersion, String targetVersion, Integer abi)
+            throws IOException {
+        JSONObject file = fixtureFileJson("ecat-core", targetVersion,
+                fixtureCoreJar(targetVersion, abi));
+        JSONObject item = baseItem("com.ecat", "ecat-core", installedVersion, targetVersion);
+        item.put("files", new ArrayList<>(Arrays.asList(file)));
+        return item;
+    }
+
+    /**
+     * 目标核夹具 jar 一次成型(重复调用幂等保 sha 稳定):manifest 按参数携带版本与 ABI。
+     * manifest 条目按规范文本手工写出——{@code Manifest.write} 在缺 {@code Manifest-Version}
+     * 主属性时按规范只产出 2 字节分隔行(与 JVM 无关),夹具手工文本自带主属性,不依赖该 API。
+     */
+    private String fixtureCoreJar(String version, Integer abi) throws IOException {
+        Path jarPath = jarPath("ecat-core", version);
+        if (!Files.exists(jarPath)) {
+            Files.createDirectories(jarPath.getParent());
+            StringBuilder manifestText = new StringBuilder();
+            manifestText.append("Manifest-Version: 1.0\r\n");
+            manifestText.append("Implementation-Version: ").append(version).append("\r\n");
+            if (abi != null) {
+                manifestText.append("Ecat-Supervisor-Abi: ").append(abi).append("\r\n");
+            }
+            manifestText.append("\r\n");
+            try (ZipOutputStream zipOut = new ZipOutputStream(Files.newOutputStream(jarPath))) {
+                zipOut.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
+                zipOut.write(manifestText.toString().getBytes(StandardCharsets.UTF_8));
+                zipOut.closeEntry();
+                zipOut.putNextEntry(new ZipEntry("placeholder.txt"));
+                zipOut.write(("core:" + version + ":abi=" + abi).getBytes(StandardCharsets.UTF_8));
+                zipOut.closeEntry();
+            }
+        }
+        return sha256Of(jarPath);
+    }
+
+    /** 台账改判是旁路面：读/写失败不得拖垮旧核启动（主结果照常 ROLLED_BACK）；可写恢复后
+     *  下次启动由启动期对账补改判，一次性 IO 故障不留永久「台账 SUCCESS、系统在旧版」。 */
+    @Test
+    public void ledgerAmendFailureKeepsRollbackAndReconcilesAtNextBoot() throws Exception {
+        CoreSidecar started = registerSidecar("1");
+        try {
+            enqueuePlan("plan-core", "2026-10-01T08:30:00Z",
+                    platformItem(ACTUAL_CORE, "5.0.0", 1));
+            rebuildOrchestrator().runPreLoadPhase();
+            CoreVersionsTestAccess.injectSource(() -> "5.0.0");
+            rebuildOrchestrator().runPostLoadPhase();
+            assertEquals(PlanState.COMPLETE, loadPlan("plan-core").getState());
+
+            // 台账目录转只读：改判写入必败（读照常；账本在 installationsRoot/<planId>/ledger.yml）
+            java.io.File ledgerDir = installationsRoot.resolve("plan-core").toFile();
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> originalPerms =
+                    java.nio.file.Files.getPosixFilePermissions(ledgerDir.toPath());
+            try {
+                java.nio.file.Files.setPosixFilePermissions(ledgerDir.toPath(),
+                        java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                                java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE));
+                sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-core\n"
+                        .getBytes(StandardCharsets.UTF_8));
+                sidecarControlWriter.flush();
+                await().atMost(2, TimeUnit.SECONDS).until(() -> started.lastContext() != null);
+
+                rebuildOrchestrator().runPostLoadPhase(); // 不得抛出
+
+                assertEquals("主结果不变：计划照常回退收场", PlanState.ROLLED_BACK,
+                        loadPlan("plan-core").getState());
+            } finally {
+                java.nio.file.Files.setPosixFilePermissions(ledgerDir.toPath(), originalPerms);
+            }
+            assertEquals("只读窗内台账仍是 SUCCESS（改判失败如实）",
+                    InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getResult());
+
+            // 可写恢复后下次启动：启动期对账补改判
+            rebuildOrchestrator().runPreLoadPhase();
+            assertEquals("启动期对账补改判台账", InstallationLedgerStore.PlanResult.ROLLED_BACK,
+                    ledgerStore.read("plan-core").get().getResult());
+            assertEquals("原 SUCCESS 留审计痕迹", InstallationLedgerStore.PlanResult.SUCCESS,
+                    ledgerStore.read("plan-core").get().getPreviousResult());
+        } finally {
+            CoreSidecarTestAccess.stop(started);
+        }
     }
 }

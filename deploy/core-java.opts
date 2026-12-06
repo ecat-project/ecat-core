@@ -1,0 +1,15 @@
+# core JVM 选项（每行一个完整选项，# 开头为注释行）
+# 读取方：supervisor 起子进程时按行读取本文件；路径由环境变量 ECAT_CORE_JAVA_OPTS_FILE 指定，
+# 缺省落部署根（supervisor 的工作目录）下的 core-java.opts。
+# 内容 = deploy/start-edge.sh 的 core JVM 配方原样搬入（Edge 形态，1GB 整机预算）；
+# 其他形态按 deploy/README.md 形态矩阵替换数值（如 Win2003 Edge+ADM 用 768m 配方并补 -DLOG_DIR）。
+# 纪律：改任何一个数之前先重算整机内存预算（start-edge.sh 文件头）。
+-Xms512m
+-Xmx512m
+-XX:+UseG1GC
+-XX:MaxMetaspaceSize=96m
+-XX:ReservedCodeCacheSize=64m
+-XX:MaxDirectMemorySize=32m
+-Xss512k
+-Dfile.encoding=UTF-8
+-DLOG_DIR=/opt/ecat/logs

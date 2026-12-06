@@ -3,10 +3,18 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.ecat</groupId>
   <artifactId>ecat-core</artifactId>
-  <version>4.0.4</version>
+  <version>4.1.0</version>
   <name>ECAT Core</name>
   <packaging>jar</packaging>
   <url>http://maven.apache.org</url>
+  <properties>
+    <!--
+      supervisor 实现 ABI：写入 fat jar manifest 的 Ecat-Supervisor-Abi（目标核对 supervisor
+      实现的行为要求档位）。supervisor 实现里的 ABI 常量与此同步修改（升级链据此判定
+      「新核需要新 supervisor」的立即生效路径）。默认 1 = P0 契约档。
+    -->
+    <ecat.supervisor.abi>1</ecat.supervisor.abi>
+  </properties>
   <dependencies>
     <dependency>
       <groupId>junit</groupId>
@@ -55,6 +63,18 @@
       <artifactId>icu4j</artifactId>
       <version>73.2</version>
     </dependency>
+    <dependency>
+      <groupId>com.tngtech.archunit</groupId>
+      <artifactId>archunit-junit4</artifactId>
+      <version>1.3.0</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.awaitility</groupId>
+      <artifactId>awaitility</artifactId>
+      <version>4.2.0</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
   <modules>
   </modules>
@@ -94,11 +114,16 @@
           <appendAssemblyId>false</appendAssemblyId>
           <archive>
             <manifest>
-              <mainClass>com.ecat.core.EcatCore</mainClass>
+              <!-- Main-Class = 薄入口：按参数分流 supervisor 形态或反射加载 EcatCore
+                   （README §1.7：分流不得把 logback / core 静态初始化拽进 supervisor JVM） -->
+              <mainClass>com.ecat.core.EcatLauncher</mainClass>
             </manifest>
             <manifestEntries>
               <Ecat-Artifact-Id>${project.artifactId}</Ecat-Artifact-Id>
               <Implementation-Version>${project.version}</Implementation-Version>
+              <!-- supervisor ABI 要求档（属性 ecat.supervisor.abi 单源）：切换链 B1/switchToCore
+                   据此判定目标核与运行中 supervisor 的兼容性；supervisor 实现里的 ABI 常量与此同步修改 -->
+              <Ecat-Supervisor-Abi>${ecat.supervisor.abi}</Ecat-Supervisor-Abi>
             </manifestEntries>
           </archive>
           <descriptorRefs>
