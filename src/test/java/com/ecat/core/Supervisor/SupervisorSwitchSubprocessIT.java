@@ -13,13 +13,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
@@ -258,16 +255,17 @@ public class SupervisorSwitchSubprocessIT {
 
     // ---- 装配期回退阻断：重试耗尽退 0 等人工（退出码的自动化锁，防变异存活）----
 
-    /** 目标换成无 supervisor 实现类的包 + 指针目录只读 → 续验按验证失败回退、落盘重试耗尽 →
+    /** 目标换成无 supervisor 实现类的包 + 指针落盘必败 → 续验按验证失败回退、落盘重试耗尽 →
      *  进程退出码必须为 0（退 1 会被 NSSM 无限重拉）且日志有 ROLLBACK_BLOCKED 行。 */
     @Test
     public void s6_assemblyRollbackBlockedExitsZeroWithRollbackBlockedLine() throws Exception {
         Scene scene = new Scene("s6asm", v1Jar.toAbsolutePath().normalize().toString(), "1.0.0");
-        // 指针放进启动前就只读的子目录（stdout 重定向文件留外层）：落盘必败不靠时序竞速
-        // （种子先在可写态落盘，随后目录转只读）
-        Path readOnlyDir = scene.dir.toPath().resolve("ro-pointer");
-        Files.createDirectories(readOnlyDir);
-        scene.pointer = readOnlyDir.resolve("pointer.properties");
+        // 指针放独立子目录（stdout 重定向文件留外层）：种子先在可写态落盘，随后把指针原子写的
+        // 临时文件名占成目录——子进程 store() 建临时文件必败，落盘必败不靠时序竞速，且对任何
+        // 用户（含 root 的云端构建）确定性成立（权限位去权对 root 无效）
+        Path pointerDir = scene.dir.toPath().resolve("ro-pointer");
+        Files.createDirectories(pointerDir);
+        scene.pointer = pointerDir.resolve("pointer.properties");
         // 自定义指针现场：current=无实现类的包、previous=v1（回退有对象）、VERIFYING+档案三键
         Path noImplJar = buildManifestOnlyJar("target-no-impl.jar", "2.0.0");
         SupervisorPointer seed = SupervisorPointer.fresh(scene.pointer);
@@ -282,29 +280,18 @@ public class SupervisorSwitchSubprocessIT {
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         seed.setStartSeq(5);
         seed.store();
-        Files.setPosixFilePermissions(readOnlyDir,
-                EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+        Files.createDirectories(pointerDir.resolve("pointer.properties.tmp"));
 
-        Set<PosixFilePermission> originalPerms =
-                Files.getPosixFilePermissions(scene.dir.toPath());
-        try {
-            scene.startSupervisor(null, "hb=100", "boot=100");
+        scene.startSupervisor(null, "hb=100", "boot=100");
 
-            await("supervisor 以 0 退出（等人工）").atMost(TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                    .until(() -> !scene.supervisor.isAlive());
-            assertEquals("装配期回退阻断必须退 0（退 1 会被 NSSM 无限重拉）", 0,
-                    scene.supervisor.exitValue());
-            scene.awaitLog("ROLLBACK_BLOCKED");
-            SupervisorPointer pointer = scene.pointerState();
-            assertTrue("指针原样（仍指向失败目标，等待人工）", pointer.isVerifying()
-                    && noImplJar.toAbsolutePath().normalize().toString().equals(pointer.getCurrent()));
-        } finally {
-            // 子目录的只读先还原，@After 的场景目录递归删除才能自回收（否则 /tmp 残留）
-            Files.setPosixFilePermissions(readOnlyDir,
-                    EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
-                            PosixFilePermission.OWNER_EXECUTE));
-            Files.setPosixFilePermissions(scene.dir.toPath(), originalPerms);
-        }
+        await("supervisor 以 0 退出（等人工）").atMost(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .until(() -> !scene.supervisor.isAlive());
+        assertEquals("装配期回退阻断必须退 0（退 1 会被 NSSM 无限重拉）", 0,
+                scene.supervisor.exitValue());
+        scene.awaitLog("ROLLBACK_BLOCKED");
+        SupervisorPointer pointer = scene.pointerState();
+        assertTrue("指针原样（仍指向失败目标，等待人工）", pointer.isVerifying()
+                && noImplJar.toAbsolutePath().normalize().toString().equals(pointer.getCurrent()));
     }
 
     /** 只有 manifest 的最小 jar（无任何类）：supervisor 实现类加载必败的对抗形态。 */

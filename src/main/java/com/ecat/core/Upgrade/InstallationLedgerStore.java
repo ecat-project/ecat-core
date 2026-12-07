@@ -35,6 +35,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Stream;
 
@@ -123,12 +124,23 @@ public class InstallationLedgerStore {
     private final Path installationsRoot;
     private final Path backupsRoot;
     private final Clock clock;
-    private final YamlAtomicFileWriter yamlWriter = new YamlAtomicFileWriter();
+    private YamlAtomicFileWriter yamlWriter = new YamlAtomicFileWriter();
 
     public InstallationLedgerStore(Path installationsRoot, Path backupsRoot, Clock clock) {
         this.installationsRoot = installationsRoot;
         this.backupsRoot = backupsRoot;
         this.clock = clock;
+    }
+
+    /**
+     * 测试缝（包级可见，仅同包测试可达；生产恒用缺省写入器，行为零变化）：替换台账 YAML
+     * 写入器。台账「落盘失败」的注入不能用目录去权实现——云端构建以 root 跑测试，root 不受
+     * 文件权限位约束，注入会整体失效（写入照常成功、断言翻红）；改为注入 write 即抛
+     * IOException 的替身，与运行用户无关，失败经 {@code write()} 的既有 IOException 包装链
+     * 上抛，与真实落盘失败同路径。
+     */
+    void setYamlWriterForTest(YamlAtomicFileWriter writer) {
+        this.yamlWriter = Objects.requireNonNull(writer, "writer");
     }
 
     /**

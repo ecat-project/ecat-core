@@ -16,6 +16,7 @@ import com.ecat.core.Utils.YamlAtomicFileWriter;
 import com.ecat.core.Version.CoreVersionsTestAccess;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.PrintStream;
@@ -1801,14 +1802,15 @@ public class UpgradeOrchestratorStateTest {
             rebuildOrchestrator().runPostLoadPhase();
             assertEquals(PlanState.COMPLETE, loadPlan("plan-core").getState());
 
-            // 台账目录转只读：改判写入必败（读照常；账本在 installationsRoot/<planId>/ledger.yml）
-            java.io.File ledgerDir = installationsRoot.resolve("plan-core").toFile();
-            java.util.Set<java.nio.file.attribute.PosixFilePermission> originalPerms =
-                    java.nio.file.Files.getPosixFilePermissions(ledgerDir.toPath());
+            // 写失败注入：换上「写入即抛 IOException」的替身写入器——读照常、写必败，与运行
+            // 用户无关（权限位手法对 root 无效，云端构建已实证）；窗口结束换回原生写入器
+            ledgerStore.setYamlWriterForTest(new YamlAtomicFileWriter() {
+                @Override
+                public void write(Map<String, Object> doc, File targetFile) throws IOException {
+                    throw new IOException("注入：台账落盘失败");
+                }
+            });
             try {
-                java.nio.file.Files.setPosixFilePermissions(ledgerDir.toPath(),
-                        java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
-                                java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE));
                 sidecarControlWriter.write("CONTEXT lastSwitch=FAILED planId=plan-core\n"
                         .getBytes(StandardCharsets.UTF_8));
                 sidecarControlWriter.flush();
@@ -1819,9 +1821,9 @@ public class UpgradeOrchestratorStateTest {
                 assertEquals("主结果不变：计划照常回退收场", PlanState.ROLLED_BACK,
                         loadPlan("plan-core").getState());
             } finally {
-                java.nio.file.Files.setPosixFilePermissions(ledgerDir.toPath(), originalPerms);
+                ledgerStore.setYamlWriterForTest(new YamlAtomicFileWriter());
             }
-            assertEquals("只读窗内台账仍是 SUCCESS（改判失败如实）",
+            assertEquals("写失败窗内台账仍是 SUCCESS（改判失败如实）",
                     InstallationLedgerStore.PlanResult.SUCCESS,
                     ledgerStore.read("plan-core").get().getResult());
 

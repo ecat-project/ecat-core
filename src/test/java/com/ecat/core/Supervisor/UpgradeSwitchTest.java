@@ -385,25 +385,30 @@ public class UpgradeSwitchTest {
 
     @Test
     public void rollbackPointerStoreFailureLeavesPointerUntouched() throws IOException {
-        // 注入缝：prepare 落盘成功后把指针目录去掉写权限——读照常、回退写必败（Linux 非 root 确定性）
+        // 注入缝：prepare 落盘成功后把指针原子写的临时文件名占成目录——回退读照常、写必败，
+        // 对任何用户（含 root）确定性成立（权限位去权对 root 无效，云端构建已实证）
         seedPointer("v1.jar", "1.0.0");
         assertTrue("翻转先行（回退才有 previous 可退）", upgradeSwitch.prepare(switchRequest(1)).passed());
-        java.util.Set<java.nio.file.attribute.PosixFilePermission> original =
-                Files.getPosixFilePermissions(folder.getRoot().toPath());
-        Files.setPosixFilePermissions(folder.getRoot().toPath(),
-                java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
-                        java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE));
-        try {
-            UpgradeSwitch.RollbackResult result = upgradeSwitch.rollback(upgradeSwitchTestPlan(), "回退");
-            assertEquals("落盘失败的回退必须显式 BLOCKED（不得伪造成功）",
-                    UpgradeSwitch.RollbackResult.Kind.BLOCKED, result.kind);
-            SupervisorPointer pointer = pointerOnDisk();
-            assertTrue("指针必须保留 VERIFYING 切换态（拒绝在坏目标上静默续跑）", pointer.isVerifying());
-            assertEquals("指针 current 必须未动（仍指向失败目标，等待人工/下代处置）",
-                    targetJar.toRealPath().toString(), pointer.getCurrent());
-        } finally {
-            Files.setPosixFilePermissions(folder.getRoot().toPath(), original);
-        }
+        poisonPointerTmp();
+
+        UpgradeSwitch.RollbackResult result = upgradeSwitch.rollback(upgradeSwitchTestPlan(), "回退");
+        assertEquals("落盘失败的回退必须显式 BLOCKED（不得伪造成功）",
+                UpgradeSwitch.RollbackResult.Kind.BLOCKED, result.kind);
+        SupervisorPointer pointer = pointerOnDisk();
+        assertTrue("指针必须保留 VERIFYING 切换态（拒绝在坏目标上静默续跑）", pointer.isVerifying());
+        assertEquals("指针 current 必须未动（仍指向失败目标，等待人工/下代处置）",
+                targetJar.toRealPath().toString(), pointer.getCurrent());
+    }
+
+    /**
+     * 落盘失败注入：把指针原子写的临时文件路径（{@code pointer.properties.tmp}，与生产
+     * {@link SupervisorPointer#store()} 的命名一致）占成目录——store() 建临时文件必抛
+     * {@link java.io.FileNotFoundException}（IOException 子类），任何特权级别都成立；
+     * 只挡写不挡读（指针本体原样，load 照常）。注入物随 TemporaryFolder 自清理。
+     */
+    private void poisonPointerTmp() throws IOException {
+        Files.createDirectories(pointerPath.resolveSibling(
+                pointerPath.getFileName().toString() + ".tmp"));
     }
 
     /** 与 prepare 产物同构的验证计划（回退入参）。 */
@@ -537,25 +542,17 @@ public class UpgradeSwitchTest {
         seed.setStartSeq(5);
         seed.store();
 
-        // 注入缝：指针目录去写权限——回退读照常、落盘必败（Linux 非 root 下确定性）
-        java.util.Set<java.nio.file.attribute.PosixFilePermission> originalPerms =
-                Files.getPosixFilePermissions(folder.getRoot().toPath());
+        // 注入缝：指针原子写的临时文件名占成目录——回退读照常、落盘必败，root 下同样成立
+        poisonPointerTmp();
         java.util.List<Long> backoffs = new ArrayList<>();
-        try {
-            Files.setPosixFilePermissions(folder.getRoot().toPath(),
-                    java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
-                            java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE));
-            UpgradeSwitch.ResumeDecision resume = upgradeSwitch.resumeDecision(installer,
-                    millis -> backoffs.add(millis),
-                    new long[] {1000L, 5000L, 15000L});
-            assertEquals("重试耗尽后必须如实报 BLOCKED", UpgradeSwitch.ResumeDecision.Kind.BLOCKED,
-                    resume.kind);
-            assertEquals("首次 + 3 次重试，退避必须用满三档",
-                    java.util.Arrays.asList(1000L, 5000L, 15000L), backoffs);
-            assertTrue("耗尽必须打 ROLLBACK_BLOCKED 行", errContains("ROLLBACK_BLOCKED"));
-            assertTrue("指针原样（仍指向失败目标，等待人工）", pointerOnDisk().isVerifying());
-        } finally {
-            Files.setPosixFilePermissions(folder.getRoot().toPath(), originalPerms);
-        }
+        UpgradeSwitch.ResumeDecision resume = upgradeSwitch.resumeDecision(installer,
+                millis -> backoffs.add(millis),
+                new long[] {1000L, 5000L, 15000L});
+        assertEquals("重试耗尽后必须如实报 BLOCKED", UpgradeSwitch.ResumeDecision.Kind.BLOCKED,
+                resume.kind);
+        assertEquals("首次 + 3 次重试，退避必须用满三档",
+                java.util.Arrays.asList(1000L, 5000L, 15000L), backoffs);
+        assertTrue("耗尽必须打 ROLLBACK_BLOCKED 行", errContains("ROLLBACK_BLOCKED"));
+        assertTrue("指针原样（仍指向失败目标，等待人工）", pointerOnDisk().isVerifying());
     }
 }

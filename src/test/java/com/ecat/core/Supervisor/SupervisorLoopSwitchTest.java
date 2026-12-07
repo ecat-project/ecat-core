@@ -16,12 +16,9 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -165,8 +162,23 @@ public class SupervisorLoopSwitchTest {
         return newLoop(pointerSpecSource());
     }
 
-    /** 恢复型注入用：第一次退避等待时执行的恢复动作（null = 无）。 */
-    private volatile Runnable permsRestorer;
+    /** 恢复型注入用：第一次退避等待时执行的注入拆除动作（删除占位目录，null = 无）。 */
+    private volatile Runnable faultClearer;
+
+    /** 落盘失败注入的占位目录路径：与生产 {@link SupervisorPointer#store()} 的临时文件命名一致。 */
+    private Path poisonedTmpPath() {
+        return pointerPath.resolveSibling(pointerPath.getFileName().toString() + ".tmp");
+    }
+
+    /**
+     * 落盘失败注入：把指针原子写的临时文件路径占成目录——store() 建临时文件必抛
+     * {@link java.io.FileNotFoundException}（IOException 子类），任何特权级别（含 root）都成立；
+     * 只挡写不挡读（指针本体原样，load 照常）。权限位去权对 root 无效，云端构建已实证；
+     * 注入物随 TemporaryFolder 自清理。
+     */
+    private void poisonPointerTmp() throws IOException {
+        Files.createDirectories(poisonedTmpPath());
+    }
 
     private SupervisorLoop newLoop(SupervisorLoop.LaunchSpecSource specSource) {
         return newLoop(specSource, millis -> clock.addAndGet(millis));
@@ -444,49 +456,41 @@ public class SupervisorLoopSwitchTest {
 
         await("指针翻转已落盘").atMost(5, TimeUnit.SECONDS)
                 .until(() -> SupervisorPointer.load(pointerPath).isVerifying());
-        // 注入缝：指针目录去写权限——读照常、回退写必败（Linux 非 root 下确定性）
-        java.io.File root = folder.getRoot();
-        Set<PosixFilePermission> originalPerms = Files.getPosixFilePermissions(root.toPath());
-        try {
-            Files.setPosixFilePermissions(root.toPath(),
-                    EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
-            secondRoundGate.countDown();
+        // 注入缝：指针原子写的临时文件名占成目录——读照常、回退写必败，root 下同样成立
+        poisonPointerTmp();
+        secondRoundGate.countDown();
 
-            // 连续落盘失败：1s/5s/15s 三次重试全败 → 退 0 等人工（退 1 会被壳无限重拉，
-            // 坏核挂死时每轮 ≥180s 永远触发不了启动限流）
-            assertEquals("重试三次仍失败必须退 0 等人工", 0, task.get(30, TimeUnit.SECONDS).intValue());
-            assertEquals("失败目标上不得再有下一轮（拒绝静默重起）", 2, launcher.startedSpecs.size());
-            SupervisorPointer pointer = SupervisorPointer.load(pointerPath);
-            assertTrue("指针保留 VERIFYING（内容未变，等待人工处置）", pointer.isVerifying());
-            assertEquals("指针 current 未动（仍指向失败目标）", v2Jar.toRealPath().toString(),
-                    pointer.getCurrent());
-            assertTrue("必须打 ROLLBACK_BLOCKED 日志行指明运维动作", logs().contains("ROLLBACK_BLOCKED"));
-        } finally {
-            Files.setPosixFilePermissions(root.toPath(), originalPerms);
-        }
+        // 连续落盘失败：1s/5s/15s 三次重试全败 → 退 0 等人工（退 1 会被壳无限重拉，
+        // 坏核挂死时每轮 ≥180s 永远触发不了启动限流）
+        assertEquals("重试三次仍失败必须退 0 等人工", 0, task.get(30, TimeUnit.SECONDS).intValue());
+        assertEquals("失败目标上不得再有下一轮（拒绝静默重起）", 2, launcher.startedSpecs.size());
+        SupervisorPointer pointer = SupervisorPointer.load(pointerPath);
+        assertTrue("指针保留 VERIFYING（内容未变，等待人工处置）", pointer.isVerifying());
+        assertEquals("指针 current 未动（仍指向失败目标）", v2Jar.toRealPath().toString(),
+                pointer.getCurrent());
+        assertTrue("必须打 ROLLBACK_BLOCKED 日志行指明运维动作", logs().contains("ROLLBACK_BLOCKED"));
     }
 
-    /** 重试窗内故障消除 → 第二次尝试完成回退（不放弃）。sleep 缝在第一次退避时恢复权限，
-     *  与重试节奏严格同步（虚拟钟，零真实等待）。 */
+    /** 重试窗内故障消除 → 第二次尝试完成回退（不放弃）。sleep 缝在第一次退避时拆除注入
+     *  （删除占位目录），与重试节奏严格同步（虚拟钟，零真实等待）。 */
     @Test
     public void rollbackRetriesSucceedAfterTransientFailure() throws Exception {
         seedPointer(v1Jar.toString(), "1.0.0");
         rounds.add(FakeLauncher.Round.declaringSwitch(switchRequest(v2Jar.toString(), "2.0.0", "plan-rs", 1)));
         rounds.add(FakeLauncher.Round.bootOkAndStay(v1Jar.toString(), "2.0.0"));
         rounds.add(FakeLauncher.Round.shutdown());
-        java.io.File root = folder.getRoot();
-        Set<PosixFilePermission> originalPerms = Files.getPosixFilePermissions(root.toPath());
-        // 第一次重试退避时刻恢复写权限：故障只持续一次尝试（与重试节奏严格同步，虚拟钟零等待）
-        permsRestorer = () -> {
+        Path poisonedTmp = poisonedTmpPath();
+        // 第一次重试退避时刻拆除注入：故障只持续一次尝试（与重试节奏严格同步，虚拟钟零等待）
+        faultClearer = () -> {
             try {
-                Files.setPosixFilePermissions(root.toPath(), originalPerms);
+                Files.deleteIfExists(poisonedTmp);
             } catch (IOException e) {
-                throw new IllegalStateException("恢复指针目录写权限失败", e);
+                throw new IllegalStateException("拆除落盘失败注入失败", e);
             }
         };
         newLoop(gatedSpecSource(), millis -> {
-            if (permsRestorer != null) {
-                permsRestorer.run();
+            if (faultClearer != null) {
+                faultClearer.run();
             }
             clock.addAndGet(millis);
         });
@@ -495,8 +499,7 @@ public class SupervisorLoopSwitchTest {
         await("指针翻转已落盘").atMost(5, TimeUnit.SECONDS)
                 .until(() -> SupervisorPointer.load(pointerPath).isVerifying());
         try {
-            Files.setPosixFilePermissions(root.toPath(),
-                    EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+            poisonPointerTmp();
             secondRoundGate.countDown();
 
             assertEquals("故障消除后回退应完成，loop 正常收场", 0, task.get(30, TimeUnit.SECONDS).intValue());
@@ -507,8 +510,12 @@ public class SupervisorLoopSwitchTest {
             assertTrue("回退轮必须带失败告知:\n" + stdinOf(2),
                     stdinOf(2).contains("CONTEXT lastSwitch=FAILED planId=plan-rs"));
         } finally {
-            permsRestorer = null;
-            Files.setPosixFilePermissions(root.toPath(), originalPerms);
+            try {
+                Files.deleteIfExists(poisonedTmp);
+            } catch (IOException e) {
+                throw new IllegalStateException("清理落盘失败注入失败", e);
+            }
+            faultClearer = null;
         }
     }
 
