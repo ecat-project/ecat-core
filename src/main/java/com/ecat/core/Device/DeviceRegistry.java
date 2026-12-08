@@ -150,7 +150,7 @@ public class DeviceRegistry implements IDeviceQuery {
 
     /**
      * 启动加载：读全部 device yml 建 (coordinate, uniqueId) → id 匹配索引。
-     * <p>必须在 IntegrationManager.loadExistingConfigEntries（createEntry→restore）之前完成
+     * <p>必须在 IntegrationLoader.loadExistingConfigEntries（createEntry→restore）之前完成
      * （EcatCore.init 内调用）。这样 getOrCreate 在 createEntry 时能命中持久化 id 覆盖构造默认 UUID。
      */
     public void load() {

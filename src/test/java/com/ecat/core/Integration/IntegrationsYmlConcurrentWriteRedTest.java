@@ -24,7 +24,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -82,34 +81,19 @@ public class IntegrationsYmlConcurrentWriteRedTest {
 
     private IntegrationManager manager;
     private File testDir;
-    /** 静态路径字段先值，@After 恢复，避免泄漏到同 JVM 的后续测试。 */
-    private static String originalConfigPath;
-    private static String originalItemPath;
-
     @Before
     public void setUp() throws Exception {
         testDir = new File("target", ".ecat-yml-race-red");
         deleteRecursively(testDir);
         assertTrue("测试目录创建失败: " + testDir, testDir.mkdirs() || testDir.exists());
 
-        manager = new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(), mock(StateManager.class));
-
-        // INTEGRATIONS_CONFIG_PATH 是 private static（ IntegrationManager :80），测试注入临时路径，
-        // 与 IntegrationManagerTest 的反射注入先例一致；记录先值，@After 恢复。
-        originalConfigPath = (String) getStaticField("INTEGRATIONS_CONFIG_PATH");
-        originalItemPath = (String) getStaticField("INTEGRATION_ITEM_PATH");
-        setStaticField("INTEGRATIONS_CONFIG_PATH", testDir.getAbsolutePath() + "/core/integrations.yml");
-        setStaticField("INTEGRATION_ITEM_PATH", testDir.getAbsolutePath() + "/integrations/%s.yml");
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）
+        manager = new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(), mock(StateManager.class),
+            testDir.getAbsolutePath() + "/core/integrations.yml", testDir.getAbsolutePath() + "/integrations/%s.yml");
     }
 
     @After
     public void tearDown() throws Exception {
-        if (originalConfigPath != null) {
-            setStaticField("INTEGRATIONS_CONFIG_PATH", originalConfigPath);
-        }
-        if (originalItemPath != null) {
-            setStaticField("INTEGRATION_ITEM_PATH", originalItemPath);
-        }
         deleteRecursively(testDir);
     }
 
@@ -279,18 +263,6 @@ public class IntegrationsYmlConcurrentWriteRedTest {
         config.put("enabled", true);
         config.put("state", "RUNNING");
         return config;
-    }
-
-    private static Object getStaticField(String name) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(null);
-    }
-
-    private static void setStaticField(String name, Object value) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(null, value);
     }
 
     private static void deleteRecursively(File file) {

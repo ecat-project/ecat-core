@@ -32,7 +32,6 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
@@ -64,7 +63,6 @@ public class ZeroIntegrationsStartupTest {
 
     private File testDir;
     private File configFile;
-    private String originalConfigPath;
     private ListAppender<ILoggingEvent> logCapture;
 
     @Before
@@ -74,9 +72,7 @@ public class ZeroIntegrationsStartupTest {
         assertTrue("测试目录创建失败: " + testDir, testDir.mkdirs() || testDir.exists());
         configFile = new File(testDir, "integrations.yml");
 
-        originalConfigPath = (String) getStaticField("INTEGRATIONS_CONFIG_PATH");
-
-        Logger managerLogger = (Logger) LoggerFactory.getLogger(IntegrationManager.class);
+        Logger managerLogger = (Logger) LoggerFactory.getLogger(IntegrationLoader.class);
         logCapture = new ListAppender<>();
         logCapture.start();
         managerLogger.addAppender(logCapture);
@@ -85,12 +81,9 @@ public class ZeroIntegrationsStartupTest {
 
     @After
     public void tearDown() throws Exception {
-        Logger managerLogger = (Logger) LoggerFactory.getLogger(IntegrationManager.class);
+        Logger managerLogger = (Logger) LoggerFactory.getLogger(IntegrationLoader.class);
         managerLogger.detachAppender(logCapture);
 
-        if (originalConfigPath != null) {
-            setStaticField("INTEGRATIONS_CONFIG_PATH", originalConfigPath);
-        }
         deleteRecursively(testDir);
     }
 
@@ -143,25 +136,14 @@ public class ZeroIntegrationsStartupTest {
     // ==================== 夹具 ====================
 
     private IntegrationManager newManager() {
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）；
+        // 单集成 yml 路径本测试不触达，保持生产默认值
         return new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(),
-            mock(StateManager.class));
+            mock(StateManager.class), configFile.getAbsolutePath(), ".ecat-data/integrations/%s.yml");
     }
 
     private void writeConfig(String content) throws Exception {
         Files.write(configFile.toPath(), content.getBytes(StandardCharsets.UTF_8));
-        setStaticField("INTEGRATIONS_CONFIG_PATH", configFile.getAbsolutePath());
-    }
-
-    private static Object getStaticField(String name) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(null);
-    }
-
-    private static void setStaticField(String name, Object value) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(null, value);
     }
 
     private static void deleteRecursively(File file) {

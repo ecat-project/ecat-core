@@ -62,8 +62,8 @@ import java.util.jar.JarOutputStream;
  *
  * <p>技法：夹具 jar = JarOutputStream 写入 ecat-config.yml + 按需嵌入
  * {@link GateStubIntegration} 的 .class（顶层类，扫描器跳含 $ 条目故嵌套类不可用）；
- * jar 路径经 {@code user.home} 重定向到临时目录；INTEGRATIONS_CONFIG_PATH 静态反射指向
- * 临时文件（@Before 存原值 @After 还原——静态字段跨测试类共享，不复原会污染同 JVM 后续用例）。
+ * jar 路径经 {@code user.home} 重定向到临时目录；integrations.yml 路径经 5 参构造器
+ * 注入临时文件（自配置存储外迁起 static 反射缝改构造注入，路径随实例、跨用例不再串台）。
  * 失败明细断言经 {@code tracker.render(0L)} 输出串 contains("&lt;coordinate&gt;:&lt;stage&gt;")
  * 形态（failures 字段 private，StartupLoadTrackerTest 先例即 render 串断言）。
  *
@@ -75,7 +75,6 @@ public class BootFailureIsolationTest {
 
     private File testDir;
     private String originalUserHome;
-    private String originalConfigPath;
 
     @Before
     public void setUp() throws Exception {
@@ -85,16 +84,11 @@ public class BootFailureIsolationTest {
 
         originalUserHome = System.getProperty("user.home");
         System.setProperty("user.home", testDir.getAbsolutePath());
-
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        originalConfigPath = (String) configPathField.get(null);
     }
 
     @After
     public void tearDown() throws Exception {
         System.setProperty("user.home", originalUserHome);
-        setStaticConfigPath(originalConfigPath);
         deleteRecursively(testDir);
     }
 
@@ -113,7 +107,8 @@ public class BootFailureIsolationTest {
         List<IntegrationInfo> infos = new ArrayList<>();
         StartupLoadTracker tracker = new StartupLoadTracker();
 
-        IntegrationManager manager = newManager();
+        // 不触 integrations.yml，保持生产默认路径语义
+        IntegrationManager manager = newManager(".ecat-data/core/integrations.yml");
         manager.collectIntegrationInfos(itgs, dependencyMap, infos, tracker);   // 不抛=boot 照常
 
         String report = tracker.render(0L);
@@ -137,7 +132,8 @@ public class BootFailureIsolationTest {
         List<IntegrationInfo> infos = new ArrayList<>();
         StartupLoadTracker tracker = new StartupLoadTracker();
 
-        newManager().collectIntegrationInfos(itgs, dependencyMap, infos, tracker);
+        // 不触 integrations.yml，保持生产默认路径语义
+        newManager(".ecat-data/core/integrations.yml").collectIntegrationInfos(itgs, dependencyMap, infos, tracker);
 
         String report = tracker.render(0L);
         assertTrue("缺失坐标应记 jar-missing，实报: " + report,
@@ -189,9 +185,8 @@ public class BootFailureIsolationTest {
     public void corruptIntegrationsYml_stillKillsBoot() throws Exception {
         File cfg = new File(testDir, "integrations.yml");
         writeString(cfg, "version: \"4.0\"\nintegrations: [unclosed");
-        setStaticConfigPath(cfg.getPath());
 
-        YAMLException ex = assertThrows(YAMLException.class, newManager()::loadIntegrations);
+        YAMLException ex = assertThrows(YAMLException.class, newManager(cfg.getPath())::loadIntegrations);
         assertNotNull("解析错误消息应可见", ex.getMessage());
     }
 
@@ -210,7 +205,8 @@ public class BootFailureIsolationTest {
         List<IntegrationInfo> infos = new ArrayList<>();
         StartupLoadTracker tracker = new StartupLoadTracker();
 
-        IntegrationManager manager = newManager();
+        // 不触 integrations.yml，保持生产默认路径语义
+        IntegrationManager manager = newManager(".ecat-data/core/integrations.yml");
         manager.collectIntegrationInfos(itgs, dependencyMap, infos, tracker);   // 不抛=boot 照常
 
         String report = tracker.render(0L);
@@ -236,10 +232,9 @@ public class BootFailureIsolationTest {
             + "    artifactId: lonely\n"
             + "    version: \"1.0.0\"\n"
             + "    enabled: true\n");
-        setStaticConfigPath(cfg.getPath());
         buildFixtureJar("lonely", true, false, "com.ecat:ghost");
 
-        IntegrationManager manager = newManager();
+        IntegrationManager manager = newManager(cfg.getPath());
         manager.loadIntegrations();   // 不抛=boot 完成（旧形态此处 IllegalStateException→RuntimeException 杀 boot）
 
         IntegrationRegistry registry = readRegistryField(manager);
@@ -259,7 +254,6 @@ public class BootFailureIsolationTest {
     public void addIntegrationWithBadJar_rollsBackWithParseFailMessage() throws Exception {
         File cfg = new File(testDir, "integrations.yml");
         writeString(cfg, "version: \"4.0\"\nintegrations: {}\n");
-        setStaticConfigPath(cfg.getPath());
         buildFixtureJar("badjar3", true, true);
 
         Map<String, Object> config = new HashMap<>();
@@ -267,7 +261,7 @@ public class BootFailureIsolationTest {
         config.put("artifactId", "badjar3");
         config.put("version", "1.0.0");
 
-        IntegrationStatus status = newManager().addIntegration("com.ecat:badjar3", config);
+        IntegrationStatus status = newManager(cfg.getPath()).addIntegration("com.ecat:badjar3", config);
 
         assertEquals(IntegrationState.STOPPED, status.getState());
         assertTrue("回滚消息应含解析失败链路消息: " + status.getMessage(),
@@ -307,9 +301,11 @@ public class BootFailureIsolationTest {
 
     // ==================== 夹具 ====================
 
-    private IntegrationManager newManager() {
+    /** integrations.yml 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删） */
+    private IntegrationManager newManager(String integrationsConfigPath) {
         return new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(),
-            mock(StateManager.class));
+            mock(StateManager.class), integrationsConfigPath,
+            new File(testDir, "integrations/%s.yml").getPath());
     }
 
     /** integrationRegistry 无公开读口，测试经反射取出（IntegrationManagerTest setPrivateField 先例同法） */
@@ -317,12 +313,6 @@ public class BootFailureIsolationTest {
         Field field = IntegrationManager.class.getDeclaredField("integrationRegistry");
         field.setAccessible(true);
         return (IntegrationRegistry) field.get(manager);
-    }
-
-    private static void setStaticConfigPath(String path) throws Exception {
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        configPathField.set(null, path);
     }
 
     /** itgs 条目值（groupId:artifactId 形态坐标，enabled 打开） */

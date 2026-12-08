@@ -39,7 +39,7 @@ import static org.mockito.Mockito.mock;
  * jar 依赖扫描缓存（F4）契约测试。
  *
  * <p>用真实 jar 夹具（内含 ecat-config.yml，与 {@code readPartialIntegrationInfoFromJar} 的
- * 读取面一致）直接驱动 {@link IntegrationManager#readJarDependencyCoordinates(File)}——
+ * 读取面一致）直接驱动门面转发 {@link IntegrationManager#readJarDependencyCoordinates(File)}（实现已随装载机制迁入 {@link IntegrationLoader#readJarDependencyCoordinates(File)}）——
  * 该方法是 getIntegrationStatus / findDependents / saveInitialDependencySnapshot 共用的
  * 重复扫描收口点。
  *
@@ -82,7 +82,7 @@ public class JarDependencyScanCacheTest {
 
         assertEquals(java.util.Arrays.asList("com.ecat:dep-a", "com.ecat:dep-b"), first);
         assertEquals("命中返回内容一致", first, second);
-        assertEquals("同 jar 重复读只扫描一次（后续命中缓存）", 1, manager.jarScanCount.get());
+        assertEquals("同 jar 重复读只扫描一次（后续命中缓存）", 1, manager.loader().jarScanCount.get());
     }
 
     @Test
@@ -101,13 +101,13 @@ public class JarDependencyScanCacheTest {
         File jar = buildJar("fixture-c", "com.ecat:dep-a");
         assertEquals(java.util.Collections.singletonList("com.ecat:dep-a"),
             manager.readJarDependencyCoordinates(jar));
-        assertEquals(1, manager.jarScanCount.get());
+        assertEquals(1, manager.loader().jarScanCount.get());
 
         // 同版本重部署：同路径覆写不同依赖（mtime/size 变化 → stat 失效）
         buildJar("fixture-c", "com.ecat:dep-x", "com.ecat:dep-y", "com.ecat:dep-z");
         assertEquals(java.util.Arrays.asList("com.ecat:dep-x", "com.ecat:dep-y", "com.ecat:dep-z"),
             manager.readJarDependencyCoordinates(jar));
-        assertEquals("替换后重扫一次", 2, manager.jarScanCount.get());
+        assertEquals("替换后重扫一次", 2, manager.loader().jarScanCount.get());
     }
 
     @Test
@@ -115,11 +115,11 @@ public class JarDependencyScanCacheTest {
         File jar = buildJar("fixture-d", "com.ecat:dep-a");
         manager.readJarDependencyCoordinates(jar);
         manager.readJarDependencyCoordinates(jar);
-        assertEquals(1, manager.jarScanCount.get());
+        assertEquals(1, manager.loader().jarScanCount.get());
 
         manager.invalidateJarDependencyCache();
         manager.readJarDependencyCoordinates(jar);
-        assertEquals("显式失效后强制重扫", 2, manager.jarScanCount.get());
+        assertEquals("显式失效后强制重扫", 2, manager.loader().jarScanCount.get());
     }
 
     // ==================== 夹具 ====================

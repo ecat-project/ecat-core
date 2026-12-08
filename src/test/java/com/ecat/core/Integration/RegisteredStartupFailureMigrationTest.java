@@ -25,12 +25,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.net.URLClassLoader;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -46,8 +46,8 @@ import java.util.jar.JarOutputStream;
  * 产品的启用接口可对失败态直接重试。
  *
  * <p>技法：子类覆盖 protected instantiateIntegration 缝隙跳过真实 JAR 加载（真实多态，
- * IntegrationManagerTest 先例）；yml 经 INTEGRATIONS_CONFIG_PATH 静态反射指向临时文件，
- * user.home 重定向到临时目录供 jar 扫描（BootFailureIsolationTest 先例）。
+ * IntegrationManagerTest 先例）；yml 路径经 5 参构造器指向临时文件（自配置存储外迁起 static 反射缝
+ * 改构造注入），user.home 重定向到临时目录供 jar 扫描（BootFailureIsolationTest 先例）。
  */
 public class RegisteredStartupFailureMigrationTest {
 
@@ -55,7 +55,6 @@ public class RegisteredStartupFailureMigrationTest {
 
     private File testDir;
     private String originalUserHome;
-    private String originalConfigPath;
     private Supplier<String> originalVersionSource;
 
     @Before
@@ -66,10 +65,6 @@ public class RegisteredStartupFailureMigrationTest {
 
         originalUserHome = System.getProperty("user.home");
         System.setProperty("user.home", testDir.getAbsolutePath());
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        originalConfigPath = (String) configPathField.get(null);
-        configPathField.set(null, new File(testDir, "integrations.yml").getPath());
 
         // 版本缝注值（CoreRequiresCoreGateTest 先例）：单测无 fat jar manifest，
         // 不注值则 requires_core 门在 loadSingleIntegration 入口先杀，桩的 onStart 根本到不了
@@ -81,9 +76,6 @@ public class RegisteredStartupFailureMigrationTest {
     public void tearDown() throws Exception {
         CoreVersionsTestAccess.injectSource(originalVersionSource);
         System.setProperty("user.home", originalUserHome);
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        configPathField.set(null, originalConfigPath);
         deleteRecursively(testDir);
     }
 
@@ -275,7 +267,7 @@ public class RegisteredStartupFailureMigrationTest {
         registry.register(COORDINATE, live);
 
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class), registry,
-                mock(StateManager.class));
+                mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
         invokeUpdateLoadedIntegrationsState(manager);
 
         Map<String, Object> node = readYmlNode();
@@ -298,7 +290,7 @@ public class RegisteredStartupFailureMigrationTest {
         registry.register(COORDINATE, live);
 
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class), registry,
-                mock(StateManager.class));
+                mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
 
         IntegrationStatus before = manager.getIntegrationStatus(COORDINATE);
         assertEquals(IntegrationState.RUNNING, before.getState());
@@ -317,7 +309,7 @@ public class RegisteredStartupFailureMigrationTest {
     public void migrationWritesStoppedReasonAndKeepsEnabled() throws Exception {
         writeConfig("RUNNING", null);
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class),
-                new IntegrationRegistry(), mock(StateManager.class));
+                new IntegrationRegistry(), mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
         StartupLoadTracker tracker = new StartupLoadTracker();
         tracker.recordFailure(COORDINATE, StartupLoadTracker.STAGE_LOAD,
                 "exception=java.lang.IllegalStateException, reason=嵌套应用启动失败(测试桩)");
@@ -339,7 +331,7 @@ public class RegisteredStartupFailureMigrationTest {
     public void reMigrationWithFreshFailureUpdatesReason() throws Exception {
         writeConfig("STOPPED", "type=load; 旧一轮失败");
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class),
-                new IntegrationRegistry(), mock(StateManager.class));
+                new IntegrationRegistry(), mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
         StartupLoadTracker freshFailure = new StartupLoadTracker();
         freshFailure.recordFailure(COORDINATE, StartupLoadTracker.STAGE_LOAD,
                 "exception=java.lang.IllegalStateException, reason=新一轮失败原因");
@@ -373,12 +365,31 @@ public class RegisteredStartupFailureMigrationTest {
         assertNull(node.get("failureReason"));
     }
 
+    /**
+     * 缝有牙（评审 S0 / 设计 §9 #6）：写盘计数缝必须真的装在被门面实际使用的 configStore 上。
+     * 既有断言面全是 {@code configWriteCount == 0}（抓「多写」），缝被旁路（评审变异 R10：
+     * 门面构造体绕开 newIntegrationConfigStore 工厂缝）时计数恒 0、既有断言恒绿——
+     * 本用例正打一次经门面的写盘，计数必须 == 1：旁路变异在此必红。
+     */
+    @Test
+    public void writeCountingSeamIsWired_facadeWriteIncrementsCounter() throws Exception {
+        writeConfig("RUNNING", null);
+        WriteCountingManager manager = new WriteCountingManager(new IntegrationRegistry());
+
+        Map<String, Map<String, Object>> doc = new LinkedHashMap<>();
+        doc.put("integrations", new LinkedHashMap<String, Object>());
+        manager.updateIntegrationsConfig(doc);
+
+        assertEquals("缝有牙：经门面写盘一次，计数缝必须被真实经过（==0 断言面抓不到的旁路形态，R10 在此必红）",
+                1, manager.configWriteCount);
+    }
+
     /** 边界：PENDING_UPGRADE 的重启失败语义不同，不由本对账迁移。 */
     @Test
     public void pendingUpgradeNotMigratedByLoadedReconciliation() throws Exception {
         writeConfig("PENDING_UPGRADE", null);
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class),
-                new IntegrationRegistry(), mock(StateManager.class));
+                new IntegrationRegistry(), mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
         StartupLoadTracker tracker = new StartupLoadTracker();
         tracker.recordFailure(COORDINATE, StartupLoadTracker.STAGE_LOAD, "exception=X, reason=y");
 
@@ -684,10 +695,16 @@ public class RegisteredStartupFailureMigrationTest {
         writeConfig("RUNNING", null);
         buildFixtureJar();
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class),
-                new IntegrationRegistry(), mock(StateManager.class)) {
+                new IntegrationRegistry(), mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath()) {
             @Override
-            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) throws Exception {
-                throw new IllegalStateException("装载失败(测试桩)");
+            IntegrationLoader newIntegrationLoader(EcatCore core, IntegrationRegistry registry, IntegrationConfigStore store) {
+                // 覆写缝已随装载机制迁入 Loader：覆写工厂返回 Loader 子类，覆写其包级虚 instantiateIntegration
+                return new IntegrationLoader(core, registry, store) {
+                    @Override
+                    LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) throws Exception {
+                        throw new IllegalStateException("装载失败(测试桩)");
+                    }
+                };
             }
         };
 
@@ -714,7 +731,7 @@ public class RegisteredStartupFailureMigrationTest {
         live.loadOption.setIntegrationInfo(integrationInfo());
         registry.register(COORDINATE, live);
         IntegrationManager manager = new IntegrationManager(mock(EcatCore.class), registry,
-                mock(StateManager.class));
+                mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
 
         IntegrationStatus response = manager.enableIntegration(COORDINATE);
 
@@ -908,21 +925,30 @@ public class RegisteredStartupFailureMigrationTest {
     public void rollbackResidueWithLiveInstance_isNotMigratedAndWritesNothing() throws Exception {
         writeConfig("RUNNING", null);
         buildFixtureJar();
+        // 缝有牙计数：覆写必须真的被 boot catch 调到（否则覆写静默失效、断言面失真）
+        final int[] loaderUnloadCalls = {0};
         WriteCountingManager manager = new WriteCountingManager(new IntegrationRegistry()) {
             @Override
-            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
-                return new LoadJarResult(new IntegrationBase() {
-                    @Override public void onInit() { }
-                    @Override public void onStart() {
-                        throw new IllegalStateException("onStart 失败(测试桩)");
+            IntegrationLoader newIntegrationLoader(EcatCore core, IntegrationRegistry registry, IntegrationConfigStore store) {
+                // unloadIntegration 覆写缝已随装载机制同迁 Loader 子类（boot catch 的 this. 虚调用点已进 Loader）
+                return new IntegrationLoader(core, registry, store) {
+                    @Override
+                    LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
+                        return new LoadJarResult(new IntegrationBase() {
+                            @Override public void onInit() { }
+                            @Override public void onStart() {
+                                throw new IllegalStateException("onStart 失败(测试桩)");
+                            }
+                            @Override public void onPause() { }
+                        }, mock(URLClassLoader.class));
                     }
-                    @Override public void onPause() { }
-                }, mock(URLClassLoader.class));
-            }
 
-            @Override
-            public void unloadIntegration(String coordinate) {
-                // 模拟「尽力回滚」失败：实例残留 registry，不出仓
+                    @Override
+                    void unloadIntegration(String coordinate) {
+                        loaderUnloadCalls[0]++;
+                        // 模拟「尽力回滚」失败：实例残留 registry，不出仓
+                    }
+                };
             }
         };
 
@@ -930,6 +956,7 @@ public class RegisteredStartupFailureMigrationTest {
 
         IntegrationRegistry registry = readRegistryField(manager);
         assertNotNull("回滚失败时实例残留 registry（尽力回滚语义）", registry.getIntegration(COORDINATE));
+        assertEquals("unload 覆写缝有牙：boot catch 确实经过覆写点", 1, loaderUnloadCalls[0]);
         Map<String, Object> node = readYmlNode();
         assertEquals("实例在场不得谎报 STOPPED", "RUNNING", node.get("state"));
         assertNull(node.get("failureReason"));
@@ -984,13 +1011,18 @@ public class RegisteredStartupFailureMigrationTest {
 
     // ==================== 夹具 ====================
 
-    /** manager：instantiateIntegration 缝隙返回指定桩实例（跳过真实 jar 装载，真实生命周期照走）。 */
+    /** manager：instantiate 缝返回指定桩实例（跳过真实 jar 装载，真实生命周期照走）——该缝已随装载机制迁入 Loader 工厂。 */
     private IntegrationManager managerWithStub(final IntegrationBase stub) {
         return new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(),
-                mock(StateManager.class)) {
+                mock(StateManager.class), new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath()) {
             @Override
-            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
-                return new LoadJarResult(stub, mock(URLClassLoader.class));
+            IntegrationLoader newIntegrationLoader(EcatCore core, IntegrationRegistry registry, IntegrationConfigStore store) {
+                return new IntegrationLoader(core, registry, store) {
+                    @Override
+                    LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
+                        return new LoadJarResult(stub, mock(URLClassLoader.class));
+                    }
+                };
             }
         };
     }
@@ -1005,20 +1037,27 @@ public class RegisteredStartupFailureMigrationTest {
     }
 
     /**
-     * 写盘计数缝：覆盖 public updateIntegrationsConfig 计写调用数——「无失败零写」与
-     * 「残留件不写」的直接断言面（内容不变断言抓不住无条件写盘的变异）。
+     * 写盘计数缝（随配置存储外迁迁移）：门面内部写盘改走 configStore 后，覆写门面 public
+     * updateIntegrationsConfig 不再被经过（静默失效风险），改经 newIntegrationConfigStore
+     * 工厂缝注入计数子类——覆写点随存储走，「无失败零写」「残留件不写」断言面不变。
      */
-    private static class WriteCountingManager extends IntegrationManager {
+    private class WriteCountingManager extends IntegrationManager {
         private int configWriteCount;
 
         private WriteCountingManager(IntegrationRegistry registry) {
-            super(mock(EcatCore.class), registry, mock(StateManager.class));
+            super(mock(EcatCore.class), registry, mock(StateManager.class),
+                new File(testDir, "integrations.yml").getPath(), new File(testDir, "integrations/%s.yml").getPath());
         }
 
         @Override
-        public void updateIntegrationsConfig(Map<String, Map<String, Object>> config) {
-            configWriteCount++;
-            super.updateIntegrationsConfig(config);
+        IntegrationConfigStore newIntegrationConfigStore(String integrationsConfigPath, String integrationItemPath) {
+            return new IntegrationConfigStore(integrationsConfigPath, integrationItemPath) {
+                @Override
+                void updateIntegrationsConfig(Map<String, Map<String, Object>> config) {
+                    configWriteCount++;
+                    super.updateIntegrationsConfig(config);
+                }
+            };
         }
     }
 
@@ -1093,9 +1132,8 @@ public class RegisteredStartupFailureMigrationTest {
     }
 
     private void invokeUpdateLoadedIntegrationsState(IntegrationManager manager) throws Exception {
-        Method method = IntegrationManager.class.getDeclaredMethod("updateLoadedIntegrationsState");
-        method.setAccessible(true);
-        method.invoke(manager);
+        // updateLoadedIntegrationsState 已随三段收敛迁 IntegrationLoader（包级），去反射改直调
+        manager.loader().updateLoadedIntegrationsState();
     }
 
     @SuppressWarnings("unchecked")

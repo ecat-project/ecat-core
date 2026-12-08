@@ -420,13 +420,13 @@ Server Start
 ConfigEntryRegistry.loadAllEntries()           // 从 YAML 加载所有条目
     │
     ▼
-IntegrationManager.loadEnabledIntegrations()   // 加载并启动集成
+IntegrationLoader.loadIntegrations()           // 加载并启动集成
     │
     ▼
-saveInitialDependencySnapshot()
+IntegrationLoader.saveInitialDependencySnapshot()
     │
     ▼
-loadExistingConfigEntries()
+IntegrationLoader.loadExistingConfigEntries()
     │
     ├─ 遍历所有 coordinate
     │   ├─ entries = registry.listByCoordinate(coordinate)

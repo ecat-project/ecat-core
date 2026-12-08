@@ -25,7 +25,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -81,32 +80,24 @@ public class IntegrationsYmlWindowsReplaceShapeRedTest {
 
     private IntegrationManager manager;
     private File testDir;
-    private static String originalConfigPath;
-    private static String originalItemPath;
+    /** 缝有牙计数：注入形状 writer 的实际替换次数（覆写若静默失效则恒 0，主断言据此红）。 */
+    private static final AtomicLong injectedMoveCount = new AtomicLong(0);
 
     @Before
     public void setUp() throws Exception {
         testDir = new File("target", ".ecat-yml-win-shape-red");
         deleteRecursively(testDir);
         assertTrue("测试目录创建失败: " + testDir, testDir.mkdirs() || testDir.exists());
+        injectedMoveCount.set(0);
 
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）
         manager = new WindowsReplaceShapeManager(
-            mock(EcatCore.class), new IntegrationRegistry(), mock(StateManager.class));
-
-        originalConfigPath = (String) getStaticField("INTEGRATIONS_CONFIG_PATH");
-        originalItemPath = (String) getStaticField("INTEGRATION_ITEM_PATH");
-        setStaticField("INTEGRATIONS_CONFIG_PATH", testDir.getAbsolutePath() + "/core/integrations.yml");
-        setStaticField("INTEGRATION_ITEM_PATH", testDir.getAbsolutePath() + "/integrations/%s.yml");
+            mock(EcatCore.class), new IntegrationRegistry(), mock(StateManager.class),
+            testDir.getAbsolutePath() + "/core/integrations.yml", testDir.getAbsolutePath() + "/integrations/%s.yml");
     }
 
     @After
     public void tearDown() throws Exception {
-        if (originalConfigPath != null) {
-            setStaticField("INTEGRATIONS_CONFIG_PATH", originalConfigPath);
-        }
-        if (originalItemPath != null) {
-            setStaticField("INTEGRATION_ITEM_PATH", originalItemPath);
-        }
         deleteRecursively(testDir);
     }
 
@@ -129,6 +120,10 @@ public class IntegrationsYmlWindowsReplaceShapeRedTest {
             totalReaderIterations += r.readerIterations;
         }
 
+        // 缝有牙（§9 #6）：注入 writer 每轮每写者各替换一次；若工厂/覆写缝静默失效，
+        // 计数恒 0——无论撕裂统计是否全零，本断言先红。
+        assertTrue("注入形状 writer 缝静默失效（injectedMoveCount=" + injectedMoveCount.get() + "）",
+            injectedMoveCount.get() >= (long) ROUNDS * WRITES_PER_WRITER * WRITERS);
         assertTrue(
             "Windows 替换形状（删除目标+重命名非原子窗口）下 integrations.yml 读者观察到静默撕裂"
                 + "（" + ROUNDS + " 轮汇总）：丢更新缺失键=" + totalMissingKeys
@@ -272,6 +267,7 @@ public class IntegrationsYmlWindowsReplaceShapeRedTest {
     private static final class WindowsReplaceShapeWriter extends YamlAtomicFileWriter {
         @Override
         protected void moveAtomicallyWithRetry(java.io.File tmpFile, java.io.File configFile) throws java.io.IOException {
+            injectedMoveCount.incrementAndGet();
             Files.deleteIfExists(configFile.toPath());
             try {
                 Thread.sleep(ABSENT_WINDOW_MS);
@@ -283,15 +279,26 @@ public class IntegrationsYmlWindowsReplaceShapeRedTest {
         }
     }
 
-    /** 注入路径:经工厂缝返回注入形状 writer(双虚分派:工厂→writer.moveAtomicallyWithRetry)。 */
+    /**
+     * 注入路径（配置存储外迁时的缝迁移）:原「门面子类覆写 newYamlAtomicFileWriter」随配置存储外迁为
+     * 「门面子类覆写 newIntegrationConfigStore 返回 ConfigStore 子类，子类覆写
+     * newYamlAtomicFileWriter」(三级虚分派:门面工厂→存储工厂→writer.moveAtomicallyWithRetry),
+     * 注入形状与生效时序(构造期间)不变。
+     */
     private static final class WindowsReplaceShapeManager extends IntegrationManager {
-        WindowsReplaceShapeManager(EcatCore core, IntegrationRegistry registry, StateManager stateManager) {
-            super(core, registry, stateManager);
+        WindowsReplaceShapeManager(EcatCore core, IntegrationRegistry registry, StateManager stateManager,
+            String integrationsConfigPath, String integrationItemPath) {
+            super(core, registry, stateManager, integrationsConfigPath, integrationItemPath);
         }
 
         @Override
-        YamlAtomicFileWriter newYamlAtomicFileWriter() {
-            return new WindowsReplaceShapeWriter();
+        IntegrationConfigStore newIntegrationConfigStore(String integrationsConfigPath, String integrationItemPath) {
+            return new IntegrationConfigStore(integrationsConfigPath, integrationItemPath) {
+                @Override
+                YamlAtomicFileWriter newYamlAtomicFileWriter() {
+                    return new WindowsReplaceShapeWriter();
+                }
+            };
         }
     }
 
@@ -303,18 +310,6 @@ public class IntegrationsYmlWindowsReplaceShapeRedTest {
         config.put("enabled", true);
         config.put("state", "RUNNING");
         return config;
-    }
-
-    private static Object getStaticField(String name) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(null);
-    }
-
-    private static void setStaticField(String name, Object value) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(null, value);
     }
 
     private static void deleteRecursively(File file) {

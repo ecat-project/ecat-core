@@ -76,7 +76,6 @@ public class CoreRequiresCoreGateTest {
 
     private File testDir;
     private String originalUserHome;
-    private String originalConfigPath;
     private java.util.function.Supplier<String> originalVersionSource;
     private Logger managerLogger;
     private ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender;
@@ -90,10 +89,6 @@ public class CoreRequiresCoreGateTest {
         originalUserHome = System.getProperty("user.home");
         System.setProperty("user.home", testDir.getAbsolutePath());
 
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        originalConfigPath = (String) configPathField.get(null);
-
         // core 版本缝注值：单测从 classes/ 加载无 manifest，门经 CoreVersions.current() 取 actual
         originalVersionSource = CoreVersionsTestAccess.currentSource();
         CoreVersionsTestAccess.injectSource(() -> ACTUAL_CORE);
@@ -105,7 +100,6 @@ public class CoreRequiresCoreGateTest {
             managerLogger.detachAppender(appender);
         }
         System.setProperty("user.home", originalUserHome);
-        setStaticConfigPath(originalConfigPath);
         CoreVersionsTestAccess.injectSource(originalVersionSource);
         deleteRecursively(testDir);
     }
@@ -158,16 +152,15 @@ public class CoreRequiresCoreGateTest {
             + "    artifactId: gate-b\n"
             + "    version: \"1.0.0\"\n"
             + "    enabled: true\n");
-        setStaticConfigPath(cfg.getPath());
         buildFixtureJar("gate-a", "^999.0.0");
         buildFixtureJar("gate-b", "*");
 
-        managerLogger = (Logger) LoggerFactory.getLogger(IntegrationManager.class);
+        managerLogger = (Logger) LoggerFactory.getLogger(IntegrationLoader.class);
         appender = new ListAppender<>();
         appender.start();
         managerLogger.addAppender(appender);
 
-        IntegrationManager manager = newManager();
+        IntegrationManager manager = newManager(cfg.getPath());
         manager.loadIntegrations();   // 不抛=boot 照常完成
 
         // 失败分类可见：startup-report 行含 <coord>:requires-core 且仅此一笔
@@ -200,7 +193,6 @@ public class CoreRequiresCoreGateTest {
     public void addIntegrationGateFailure_rollsBackViaExistingCatch() throws Exception {
         File cfg = new File(testDir, "integrations.yml");
         writeString(cfg, "version: \"4.0\"\nintegrations: {}\n");
-        setStaticConfigPath(cfg.getPath());
         buildFixtureJar("gate-a", "^999.0.0");
 
         Map<String, Object> config = new HashMap<>();
@@ -208,7 +200,7 @@ public class CoreRequiresCoreGateTest {
         config.put("artifactId", "gate-a");
         config.put("version", "1.0.0");
 
-        IntegrationManager manager = newManager();
+        IntegrationManager manager = newManager(cfg.getPath());
         IntegrationStatus status = manager.addIntegration("com.ecat:gate-a", config);
 
         assertEquals(IntegrationState.STOPPED, status.getState());
@@ -240,10 +232,9 @@ public class CoreRequiresCoreGateTest {
             + "    version: \"1.0.0\"\n"
             + "    enabled: false\n"
             + "    state: STOPPED\n");
-        setStaticConfigPath(cfg.getPath());
         buildFixtureJar("gate-a", "^999.0.0");
 
-        IntegrationManager manager = newManager();
+        IntegrationManager manager = newManager(cfg.getPath());
         IntegrationStatus status = manager.enableIntegration("com.ecat:gate-a");
 
         assertEquals(IntegrationState.STOPPED, status.getState());
@@ -310,7 +301,8 @@ public class CoreRequiresCoreGateTest {
     /** 对未实例化坐标直调 unloadIntegration：无异常、registry 零变化（门失败坐标回滚无害性） */
     @Test
     public void unloadIntegrationOnUnloadedCoordinate_harmless() throws Exception {
-        IntegrationManager manager = newManager();
+        // 不触 integrations.yml，保持生产默认路径语义
+        IntegrationManager manager = newManager(".ecat-data/core/integrations.yml");
         IntegrationRegistry registry = readRegistryField(manager);
         assertNull("前置：坐标未注册", registry.getIntegration("com.ecat:never-there"));
 
@@ -336,9 +328,11 @@ public class CoreRequiresCoreGateTest {
 
     // ==================== 夹具 ====================
 
-    private IntegrationManager newManager() {
+    /** integrations.yml 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删） */
+    private IntegrationManager newManager(String integrationsConfigPath) {
         return new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(),
-            mock(StateManager.class));
+            mock(StateManager.class), integrationsConfigPath,
+            new File(testDir, "integrations/%s.yml").getPath());
     }
 
     /** integrationRegistry 无公开读口，测试经反射取出（BootFailureIsolationTest readRegistryField 同法） */
@@ -346,12 +340,6 @@ public class CoreRequiresCoreGateTest {
         Field field = IntegrationManager.class.getDeclaredField("integrationRegistry");
         field.setAccessible(true);
         return (IntegrationRegistry) field.get(manager);
-    }
-
-    private static void setStaticConfigPath(String path) throws Exception {
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        configPathField.set(null, path);
     }
 
     private static IntegrationInfo info(String coordinate, String requiresCore) {

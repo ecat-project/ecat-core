@@ -124,7 +124,7 @@ public class IntegrationStatus {
     /**
      * 是否启用(integrations.yml 的 enabled 字段真相值)。前端启停开关据此判定,
      * 不再单看 state——state 可能与 enabled 不一致(手动改 yml 不重启等脏数据),
-     * 见 IntegrationManager.getIntegrationStatus 的显示层纠正。
+     * 见 IntegrationStatusQuery.statusOf 的显示层纠正。
      */
     @Getter
     @Setter

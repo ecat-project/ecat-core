@@ -26,7 +26,8 @@ boot 某轮启动失败（enabled=true 的登记件）
         判据：enabled=true ∧ yml state ∈ 形态谓词 ∧ registry 无实例 ∧ tracker 有六级失败账
         → state=STOPPED，failureReason="type=<失败级>; <结构化明细>"，update 刷新
 
-对账后：updateLoadedIntegrationsState 把「enabled ∧ 非RUNNING ∧ registry 有实例 ∧ 非超时件」
+对账后：updateLoadedIntegrationsState（归属 IntegrationLoader，刀 2 重构后经门面
+        loadIntegrations 编排调用）把「enabled ∧ 非RUNNING ∧ registry 有实例 ∧ 非超时件」
         翻回 RUNNING 并清 failureReason（本轮真加载成功的件自愈）
 
 enable 重试（产品启用接口，登记成员语义）
@@ -70,5 +71,5 @@ enable 重试（产品启用接口，登记成员语义）
 ## 5. 恢复路径
 
 1. **启用重试（首选，不重启）**：失败态 `canEnable=true`，产品启用接口对登记成员全量加载重试（装载序推导走登记成员语义：坐标已在推导集属合法输入，覆盖并入）。成功→RUNNING 并清原因；仍失败→保持 STOPPED 并把本次原因落登记。
-2. **下轮 boot 自动重试**：存量失败件 enabled 保留，重启后自动重新加载；成功由 `updateLoadedIntegrationsState` 翻回 RUNNING。
+2. **下轮 boot 自动重试**：存量失败件 enabled 保留，重启后自动重新加载；成功由 `updateLoadedIntegrationsState`（IntegrationLoader，下同）翻回 RUNNING。
 3. **停用/移除**：失败态 `canDisable=false`（未在运行）；`canRemove` 在没有初始依赖者时为 `true`（有初始依赖者时为 `false`），可直接移除后重新接入。

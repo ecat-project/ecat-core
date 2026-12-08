@@ -21,7 +21,6 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import java.lang.reflect.Field;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.List;
@@ -194,10 +193,7 @@ public class IntegrationManagerStartupTimeoutTest {
                 .thenReturn(Arrays.asList(entry("e1", "com.ecat:hung")));
 
         // 先把坐标标记为超时（模拟 guardedOnStart 的执法结果），再走全量恢复入口
-        Field field = IntegrationManager.class.getDeclaredField("startupTimedOutCoordinates");
-        field.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        java.util.Set<String> marked = (java.util.Set<String>) field.get(manager);
+        java.util.Set<String> marked = manager.loader().startupTimedOutCoordinates;
         marked.add("com.ecat:hung");
 
         StartupLoadTracker tracker = new StartupLoadTracker();
@@ -215,16 +211,12 @@ public class IntegrationManagerStartupTimeoutTest {
 
     private IntegrationManager newManager() {
         IntegrationManager manager = new IntegrationManager(core, integrationRegistry, stateManager);
-        manager.guardedTimeoutMs = TIGHT_BUDGET_MS;
+        manager.loader().guardedTimeoutMs = TIGHT_BUDGET_MS;
         return manager;
     }
 
     private static boolean isMarkedTimedOut(IntegrationManager manager, String coordinate) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField("startupTimedOutCoordinates");
-        field.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        java.util.Set<String> marked = (java.util.Set<String>) field.get(manager);
-        return marked.contains(coordinate);
+        return manager.loader().startupTimedOutCoordinates.contains(coordinate);
     }
 
     private static ConfigEntry entry(String id, String coordinate) {

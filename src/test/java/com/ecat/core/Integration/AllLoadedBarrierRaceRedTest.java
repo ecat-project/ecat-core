@@ -28,7 +28,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -71,8 +70,6 @@ public class AllLoadedBarrierRaceRedTest {
     private IntegrationManager manager;
     private BusRegistry bus;
     private File testDir;
-    private static String originalConfigPath;
-    private static String originalItemPath;
 
     @Before
     public void setUp() throws Exception {
@@ -87,32 +84,21 @@ public class AllLoadedBarrierRaceRedTest {
         EcatCore core = mock(EcatCore.class);
         when(core.getBusRegistry()).thenReturn(bus);
 
-        manager = new IntegrationManager(core, new IntegrationRegistry(), mock(StateManager.class));
-
-        originalConfigPath = (String) getStaticField("INTEGRATIONS_CONFIG_PATH");
-        originalItemPath = (String) getStaticField("INTEGRATION_ITEM_PATH");
-        setStaticField("INTEGRATIONS_CONFIG_PATH", testDir.getAbsolutePath() + "/core/integrations.yml");
-        setStaticField("INTEGRATION_ITEM_PATH", testDir.getAbsolutePath() + "/integrations/%s.yml");
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）
+        manager = new IntegrationManager(core, new IntegrationRegistry(), mock(StateManager.class),
+            testDir.getAbsolutePath() + "/core/integrations.yml", testDir.getAbsolutePath() + "/integrations/%s.yml");
     }
 
     @After
     public void tearDown() throws Exception {
-        if (originalConfigPath != null) {
-            setStaticField("INTEGRATIONS_CONFIG_PATH", originalConfigPath);
-        }
-        if (originalItemPath != null) {
-            setStaticField("INTEGRATION_ITEM_PATH", originalItemPath);
-        }
         deleteRecursively(testDir);
     }
 
     @Test
     public void allLoadedMustNotBePublishedWhileIntegrationLoadStillPending() throws Exception {
-        // 1) 反射替换 executorService（:85，private 非 final）为「持有任务 + 超时」池。
+        // 1) 经 loader() 替换 executorService（启动池已随装载机制迁装载器，包级非 final）为「持有任务 + 超时」池。
         TimedOutHoldingExecutor timedOutPool = new TimedOutHoldingExecutor();
-        Field executorField = IntegrationManager.class.getDeclaredField("executorService");
-        executorField.setAccessible(true);
-        executorField.set(manager, timedOutPool);
+        manager.loader().executorService = timedOutPool;
 
         // 2) 池中预置一个已提交、从未运行的集成加载任务（生产等价物：loadSingleIntegration 卡住）。
         timedOutPool.execute(() -> { });
@@ -234,18 +220,6 @@ public class AllLoadedBarrierRaceRedTest {
         public <T> T invokeAny(java.util.Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) {
             throw new UnsupportedOperationException("本复刻池仅复刻 loadIntegrations 的 execute/shutdown/awaitTermination 路径");
         }
-    }
-
-    private static Object getStaticField(String name) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(null);
-    }
-
-    private static void setStaticField(String name, Object value) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(null, value);
     }
 
     private static void deleteRecursively(File file) {

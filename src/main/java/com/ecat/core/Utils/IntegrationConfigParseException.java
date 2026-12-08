@@ -22,7 +22,7 @@ import lombok.Getter;
  * jar 内 ecat-config.yml 解析失败的唯一异常类型：jarPath + 原因链，替代 printStackTrace 吞异常。
  *
  * <p>场景：解析失败 = jar 损坏 / 非 YAML 内容 / 字段类型错。调用方两路：
- * boot 扫描区（IntegrationManager.collectIntegrationInfos，隔离点账后该坐标不加载，
+ * boot 扫描区（IntegrationLoader.collectIntegrationInfos，隔离点账后该坐标不加载，
  * 其余集成照常）；运行时 buildIntegrationInfo（经既有 {@code throws Exception} 传导至
  * 热加载回滚，REST message 可见）。坏 jar 不以「无依赖无 requires_core」的默认形态
  * 混入加载序（修复 = 重传/修正该集成 jar）。

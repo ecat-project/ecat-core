@@ -393,7 +393,7 @@ onAllExistEntriesLoaded()
 
 1. **异常不阻止其他集成** — 如果某个集成的 `onAllExistEntriesLoaded()` 抛出异常，`IntegrationManager` 会捕获并记录日志，不影响其他集成的加载。
 
-2. **只在启动时调用** — `onAllExistEntriesLoaded()` 仅在系统启动阶段的 `loadExistingConfigEntries()` 流程中调用。运行时通过 Config Flow 新创建的 entry 不会触发此钩子。
+2. **只在启动时调用** — `onAllExistEntriesLoaded()` 仅在系统启动阶段 IntegrationLoader 的 `loadExistingConfigEntries()` 流程中调用。运行时通过 Config Flow 新创建的 entry 不会触发此钩子。
 
 3. **传入全量列表** — `entries` 参数包含该集成的**所有**已持久化条目，包括 `enabled=false` 的（已禁用的）条目。如果只需要启用的条目，需自行过滤：
 

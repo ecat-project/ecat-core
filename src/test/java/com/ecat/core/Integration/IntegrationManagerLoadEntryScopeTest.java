@@ -49,7 +49,7 @@ import static org.mockito.Mockito.when;
  * 该点位是 core logger，ClassLoaderCoordinateFilter 不写 coordinate，身份只能来自 scope）。
  *
  * <p>范式复用 IntegrationManagerMergeEntriesTest：mock core/registry + 假集成反射直驱，
- * 全程同步无等待。日志事件经 ListAppender 挂单例 context 的 IntegrationManager logger 捕获。
+ * 全程同步无等待。日志事件经 ListAppender 挂单例 context 的 IntegrationLoader logger 捕获（entry 恢复日志已随装载机制归 Loader）。
  */
 public class IntegrationManagerLoadEntryScopeTest {
 
@@ -74,7 +74,7 @@ public class IntegrationManagerLoadEntryScopeTest {
 
         appender = new ListAppender<>();
         appender.start();
-        imLogger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(IntegrationManager.class);
+        imLogger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(IntegrationLoader.class);
         imLogger.addAppender(appender);
     }
 

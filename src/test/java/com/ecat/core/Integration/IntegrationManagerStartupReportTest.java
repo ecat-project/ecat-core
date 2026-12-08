@@ -27,7 +27,6 @@ import org.junit.Test;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
-import java.lang.reflect.Field;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.List;
@@ -173,7 +172,7 @@ public class IntegrationManagerStartupReportTest {
     @Test
     public void blockingCreateEntry_warnsByContract() throws Exception {
         IntegrationManager manager = newManager();
-        manager.createEntryBudgetMs = 1L;
+        manager.loader().createEntryBudgetMs = 1L;
 
         Mockito.when(integrationRegistry.getIntegration("com.ecat:fast")).thenReturn(new FastIntegration());
         Mockito.when(entryRegistry.listByCoordinate("com.ecat:fast"))
@@ -191,12 +190,10 @@ public class IntegrationManagerStartupReportTest {
 
     // ==================== 辅助 ====================
 
-    /** 构造真实 manager 并把 log 换成 mock（构造器内 LogFactory 赋值需事后覆盖才能断言 WARN） */
+    /** 构造真实 manager 并把 Loader 的 log 换成 mock（createEntry 预算 WARN 由装载器 logger 输出，装载机制迁入 Loader 后经 loader() 覆盖） */
     private IntegrationManager newManager() throws Exception {
         IntegrationManager manager = new IntegrationManager(core, integrationRegistry, stateManager);
-        Field logField = IntegrationManager.class.getDeclaredField("log");
-        logField.setAccessible(true);
-        logField.set(manager, log);
+        manager.loader().log = log;
         return manager;
     }
 

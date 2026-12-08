@@ -17,6 +17,7 @@
 package com.ecat.core.Integration;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -53,5 +54,32 @@ public class IntegrationManagerRestartReasonTest {
         manager.restartSystem(4);
 
         assertEquals(Arrays.asList("SWITCH_CORE:9", "RESTART_REQUESTED:4"), calls);
+    }
+
+    /**
+     * 无参重载委托默认原因 RESTART_REQUESTED 与默认延迟（延迟值取
+     * {@link SystemRestarter#getDefaultDelaySeconds()}，不得写死）；注入的替身经
+     * {@code getSystemRestarter()} 只读透出且为同一实例。
+     */
+    @Test
+    public void restartSystemNoArgUsesDefaultDelayAndRestarterRoundTrips() {
+        EcatCore core = Mockito.mock(EcatCore.class);
+        IntegrationManager manager = new IntegrationManager(core,
+                Mockito.mock(IntegrationRegistry.class), Mockito.mock(StateManager.class));
+
+        final List<String> calls = new ArrayList<String>();
+        SystemRestarter restarter = new SystemRestarter() {
+            @Override
+            public void scheduleRestart(ExitReason reason, int delaySeconds) {
+                calls.add(reason.name() + ":" + delaySeconds);
+            }
+        };
+        manager.setSystemRestarter(restarter);
+
+        manager.restartSystem();
+
+        assertEquals("无参重载 = RESTART_REQUESTED + 默认延迟（页内重启口径）",
+            Arrays.asList("RESTART_REQUESTED:" + SystemRestarter.getDefaultDelaySeconds()), calls);
+        assertSame("getSystemRestarter 只读透出注入的替身", restarter, manager.getSystemRestarter());
     }
 }

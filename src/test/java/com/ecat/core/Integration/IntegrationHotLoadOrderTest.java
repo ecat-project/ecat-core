@@ -44,7 +44,6 @@ public class IntegrationHotLoadOrderTest {
     private File testDir;
     private IntegrationRegistry integrationRegistry;
     private String originalUserHome;
-    private String originalConfigPath;
 
     @Before
     public void setUp() throws Exception {
@@ -55,18 +54,12 @@ public class IntegrationHotLoadOrderTest {
         originalUserHome = System.getProperty("user.home");
         System.setProperty("user.home", testDir.getAbsolutePath());
 
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        originalConfigPath = (String) configPathField.get(null);
         writeConfig("com.ecat:hot-root", "com.ecat:hot-child");
     }
 
     @After
     public void tearDown() throws Exception {
         System.setProperty("user.home", originalUserHome);
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        configPathField.set(null, originalConfigPath);
         deleteRecursively(testDir);
     }
 
@@ -109,9 +102,12 @@ public class IntegrationHotLoadOrderTest {
     }
 
     private IntegrationManager newManager() {
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）；
+        // 路径文件由 writeConfig 落在固定位置（setUp 与各用例先于 newManager 调用它）
         integrationRegistry = new IntegrationRegistry();
         return new IntegrationManager(mock(EcatCore.class), integrationRegistry,
-            mock(StateManager.class));
+            mock(StateManager.class), new File(testDir, "integrations.yml").getPath(),
+            new File(testDir, "integrations/%s.yml").getPath());
     }
 
     private static final class LoadedIntegration extends GateStubIntegration {
@@ -172,14 +168,6 @@ public class IntegrationHotLoadOrderTest {
         appendConfigEntry(yml, rootCoordinate);
         appendConfigEntry(yml, childCoordinate);
         writeString(new File(testDir, "integrations.yml"), yml.toString());
-        Field configPathField;
-        try {
-            configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-            configPathField.setAccessible(true);
-            configPathField.set(null, new File(testDir, "integrations.yml").getPath());
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
-        }
     }
 
     private static void appendConfigEntry(StringBuilder yml, String coordinate) {

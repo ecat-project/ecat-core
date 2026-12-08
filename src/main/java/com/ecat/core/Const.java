@@ -73,7 +73,7 @@ public class Const {
      * 可增长数据一律走 {@link #integrationStorageDir}。</p>
      *
      * <p>groupId 作为一个目录段保留点号（不转斜杠——m2 式拆段是
-     * {@code IntegrationManager.getJarPath} 的仓库布局，与数据目录无关），
+     * {@code IntegrationLoader.getJarPath} 的仓库布局，与数据目录无关），
      * 与 config_entries 布局对齐。禁止再自拼路径（历史分叉根因：常量有、
      * 分配机制无，media/llm-agent 坐标式与 mediagateway 短名直挂由此而来）。</p>
      *

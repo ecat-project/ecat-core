@@ -26,7 +26,6 @@ import org.junit.Test;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,9 +61,6 @@ public class IntegrationsYmlReadCacheTest {
     private IntegrationManager manager;
     private File testDir;
     private File configFile;
-    /** 静态路径字段先值，@After 恢复，避免泄漏到同 JVM 的后续测试。 */
-    private static String originalConfigPath;
-    private static String originalItemPath;
 
     @Before
     public void setUp() throws Exception {
@@ -74,22 +70,13 @@ public class IntegrationsYmlReadCacheTest {
         configFile = new File(testDir, "core/integrations.yml");
         assertTrue(configFile.getParentFile().mkdirs() || configFile.getParentFile().exists());
 
-        manager = new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(), mock(StateManager.class));
-
-        originalConfigPath = (String) getStaticField("INTEGRATIONS_CONFIG_PATH");
-        originalItemPath = (String) getStaticField("INTEGRATION_ITEM_PATH");
-        setStaticField("INTEGRATIONS_CONFIG_PATH", configFile.getAbsolutePath());
-        setStaticField("INTEGRATION_ITEM_PATH", testDir.getAbsolutePath() + "/integrations/%s.yml");
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）
+        manager = new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(), mock(StateManager.class),
+            configFile.getAbsolutePath(), testDir.getAbsolutePath() + "/integrations/%s.yml");
     }
 
     @After
     public void tearDown() throws Exception {
-        if (originalConfigPath != null) {
-            setStaticField("INTEGRATIONS_CONFIG_PATH", originalConfigPath);
-        }
-        if (originalItemPath != null) {
-            setStaticField("INTEGRATION_ITEM_PATH", originalItemPath);
-        }
         deleteRecursively(testDir);
     }
 
@@ -103,7 +90,7 @@ public class IntegrationsYmlReadCacheTest {
 
         assertEquals("内容一致", "aaaa", stateOf(first));
         assertEquals("内容一致", "aaaa", stateOf(second));
-        assertEquals("stat 未变的重复读只解析一次（后续命中缓存）", 1, manager.configParseCount.get());
+        assertEquals("stat 未变的重复读只解析一次（后续命中缓存）", 1, manager.store().configParseCount.get());
     }
 
     @Test
@@ -120,7 +107,7 @@ public class IntegrationsYmlReadCacheTest {
         assertFalse("外层改动不得回流缓存", second.containsKey("polluted-root"));
         assertFalse("integrations 节点改动不得回流缓存",
             ((Map<?, ?>) second.get("integrations")).containsKey("polluted:key"));
-        assertEquals("改动不回流，第二次读仍是缓存命中", 1, manager.configParseCount.get());
+        assertEquals("改动不回流，第二次读仍是缓存命中", 1, manager.store().configParseCount.get());
     }
 
     @Test
@@ -128,7 +115,7 @@ public class IntegrationsYmlReadCacheTest {
         atomicWrite(configFile, yamlOf("aaaa"));
         Map<String, Map<String, Object>> before = manager.loadIntegrationsConfig();
         assertEquals("aaaa", stateOf(before));
-        assertEquals(1, manager.configParseCount.get());
+        assertEquals(1, manager.store().configParseCount.get());
         long sizeBefore = Files.size(configFile.toPath());
 
         // 同字节长度原子替换（AAAA→BBBB）：mtime/inode 变化必须触发失效，缓存不得喂旧值
@@ -138,7 +125,7 @@ public class IntegrationsYmlReadCacheTest {
 
         Map<String, Map<String, Object>> after = manager.loadIntegrationsConfig();
         assertEquals("替换后读必须看到新内容", "bbbb", stateOf(after));
-        assertEquals("失效后重解析一次", 2, manager.configParseCount.get());
+        assertEquals("失效后重解析一次", 2, manager.store().configParseCount.get());
     }
 
     @Test
@@ -154,7 +141,7 @@ public class IntegrationsYmlReadCacheTest {
         assertTrue("第二次写后读同时可见新旧键", integrations.containsKey("com.ecat:int-b"));
 
         // 写路径主动换新缓存：全程（含 save 内部的读）零次磁盘解析——文件由写方创建而非外部放置
-        assertEquals("写后读全走缓存刷新，无重解析", 0, manager.configParseCount.get());
+        assertEquals("写后读全走缓存刷新，无重解析", 0, manager.store().configParseCount.get());
     }
 
     @Test
@@ -218,18 +205,6 @@ public class IntegrationsYmlReadCacheTest {
         cfg.put("version", "1.0.0");
         cfg.put("enabled", true);
         return cfg;
-    }
-
-    private static Object getStaticField(String name) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(null);
-    }
-
-    private static void setStaticField(String name, Object value) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(null, value);
     }
 
     private static void deleteRecursively(File file) {

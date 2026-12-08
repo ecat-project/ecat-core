@@ -80,10 +80,10 @@ public class IntegrationManagerTest {
         // 设置类加载器模拟
         when(restartClassLoader.getURLs()).thenReturn(new URL[0]);
 
-        // 初始化IntegrationManager
-        integrationManager = new IntegrationManager(core, integrationRegistry, stateManager);
-        setPrivateField(integrationManager, "INTEGRATIONS_CONFIG_PATH", testConfigDir + "/core/integrations.yml");
-        setPrivateField(integrationManager, "INTEGRATION_ITEM_PATH", testConfigDir + "/integrations/%s.yml");
+        // 初始化IntegrationManager（路径经 5 参构造器注入——自配置存储外迁起路径随 ConfigStore 实例化，
+        // static 字段反射缝已删）
+        integrationManager = new IntegrationManager(core, integrationRegistry, stateManager,
+            testConfigDir + "/core/integrations.yml", testConfigDir + "/integrations/%s.yml");
     }
 
     @After
@@ -506,11 +506,10 @@ public class IntegrationManagerTest {
         Map<String, List<String>> testGraph = new HashMap<>();
         testGraph.put("com.ecat:integration-common", Arrays.asList("com.ecat:integration-a", "com.ecat:integration-b"));
 
-        setPrivateField(integrationManager, "initialDependencyGraph", testGraph);
+        integrationManager.loader().initialDependencyGraph = testGraph;
 
         // 验证 initialDependencyGraph 已被正确设置
-        @SuppressWarnings("unchecked")
-        Map<String, List<String>> graph = (Map<String, List<String>>) getPrivateField(integrationManager, "initialDependencyGraph");
+        Map<String, List<String>> graph = integrationManager.loader().initialDependencyGraph;
         assertNotNull(graph);
         assertTrue(graph.containsKey("com.ecat:integration-common"));
         assertEquals(2, graph.get("com.ecat:integration-common").size());
@@ -529,10 +528,10 @@ public class IntegrationManagerTest {
         testGraph.put("com.ecat:integration-common", Arrays.asList("com.ecat:integration-a", "com.ecat:integration-b"));
         testGraph.put("com.ecat:integration-a", Arrays.asList("com.ecat:integration-c"));
 
-        setPrivateField(integrationManager, "initialDependencyGraph", testGraph);
+        integrationManager.loader().initialDependencyGraph = testGraph;
 
-        // 调用 getInitialDependents
-        List<String> dependents = (List<String>) invokePrivateMethod(integrationManager, "getInitialDependents", "com.ecat:integration-common");
+        // 调用 getInitialDependents（已迁 Loader 包级 initialDependentsOf，去反射改直调）
+        List<String> dependents = integrationManager.loader().initialDependentsOf("com.ecat:integration-common");
 
         // 验证返回结果
         assertNotNull(dependents);
@@ -548,10 +547,10 @@ public class IntegrationManagerTest {
     @Test
     public void testGetInitialDependents_NoDependents() throws Exception {
         // 设置空的 initialDependencyGraph
-        setPrivateField(integrationManager, "initialDependencyGraph", new HashMap<>());
+        integrationManager.loader().initialDependencyGraph = new HashMap<>();
 
-        // 调用 getInitialDependents
-        List<String> dependents = (List<String>) invokePrivateMethod(integrationManager, "getInitialDependents", "com.ecat:integration-unknown");
+        // 调用 getInitialDependents（已迁 Loader 包级 initialDependentsOf）
+        List<String> dependents = integrationManager.loader().initialDependentsOf("com.ecat:integration-unknown");
 
         // 验证返回空列表
         assertNotNull(dependents);
@@ -565,10 +564,10 @@ public class IntegrationManagerTest {
     @Test
     public void testGetInitialDependents_NoSnapshot() throws Exception {
         // 设置 initialDependencyGraph 为 null
-        setPrivateField(integrationManager, "initialDependencyGraph", null);
+        integrationManager.loader().initialDependencyGraph = null;
 
-        // 调用 getInitialDependents
-        List<String> dependents = (List<String>) invokePrivateMethod(integrationManager, "getInitialDependents", "com.ecat:integration-common");
+        // 调用 getInitialDependents（已迁 Loader 包级 initialDependentsOf）
+        List<String> dependents = integrationManager.loader().initialDependentsOf("com.ecat:integration-common");
 
         // 验证返回空列表
         assertNotNull(dependents);
@@ -587,20 +586,13 @@ public class IntegrationManagerTest {
         // 设置 initialDependencyGraph - integration-a 没有初始依赖者
         Map<String, List<String>> testGraph = new HashMap<>();
         // integration-a 不在 graph 中，表示它初始时没有被依赖
-        setPrivateField(integrationManager, "initialDependencyGraph", testGraph);
+        integrationManager.loader().initialDependencyGraph = testGraph;
 
-        // 模拟 getIntegrationStatus 返回
-        IntegrationStatus mockStatus = IntegrationStatus.builder()
-                .coordinate("com.ecat:integration-new")
-                .dependencies(Arrays.asList("com.ecat:integration-a"))
-                .build();
-
-        // 使用 spy 来模拟 getIntegrationStatus 方法
-        IntegrationManager spyManager = spy(integrationManager);
-        doReturn(mockStatus).when(spyManager).getIntegrationStatus(anyString());
-
-        // 调用 requiresClassLoaderHierarchyChange
-        boolean needsChange = (boolean) invokePrivateMethod(spyManager, "requiresClassLoaderHierarchyChange", "com.ecat:integration-new");
+        // 结果对象与工厂成形起直接测 Loader 的 2 参谓词（1 参谓词的数据面改经 statusQuery 现算，
+        // spy 截获门面 getIntegrationStatus 失效——评审附录 J#2）；1 参谓词的
+        // 组装面（statusOf 取依赖 → 2 参判定）由特征测试 enable 用例守
+        boolean needsChange = integrationManager.loader().requiresHierarchyChange("com.ecat:integration-new",
+                Arrays.asList("com.ecat:integration-a"));
 
         // 验证需要调整
         assertTrue(needsChange);
@@ -618,20 +610,10 @@ public class IntegrationManagerTest {
         // 设置 initialDependencyGraph - integration-a 已经有初始依赖者
         Map<String, List<String>> testGraph = new HashMap<>();
         testGraph.put("com.ecat:integration-a", Arrays.asList("com.ecat:integration-b"));
-        setPrivateField(integrationManager, "initialDependencyGraph", testGraph);
+        integrationManager.loader().initialDependencyGraph = testGraph;
 
-        // 模拟 getIntegrationStatus 返回
-        IntegrationStatus mockStatus = IntegrationStatus.builder()
-                .coordinate("com.ecat:integration-new")
-                .dependencies(Arrays.asList("com.ecat:integration-a"))
-                .build();
-
-        // 使用 spy 来模拟 getIntegrationStatus 方法
-        IntegrationManager spyManager = spy(integrationManager);
-        doReturn(mockStatus).when(spyManager).getIntegrationStatus(anyString());
-
-        // 调用 requiresClassLoaderHierarchyChange
-        boolean needsChange = (boolean) invokePrivateMethod(spyManager, "requiresClassLoaderHierarchyChange", "com.ecat:integration-new");
+        boolean needsChange = integrationManager.loader().requiresHierarchyChange("com.ecat:integration-new",
+                Arrays.asList("com.ecat:integration-a"));
 
         // 验证不需要调整
         assertFalse(needsChange);
@@ -643,20 +625,10 @@ public class IntegrationManagerTest {
     @Test
     public void testRequiresClassLoaderHierarchyChange_NoDependencies() throws Exception {
         // 设置 initialDependencyGraph
-        setPrivateField(integrationManager, "initialDependencyGraph", new HashMap<>());
+        integrationManager.loader().initialDependencyGraph = new HashMap<>();
 
-        // 模拟 getIntegrationStatus 返回 - 无依赖
-        IntegrationStatus mockStatus = IntegrationStatus.builder()
-                .coordinate("com.ecat:integration-new")
-                .dependencies(Arrays.asList())
-                .build();
-
-        // 使用 spy 来模拟 getIntegrationStatus 方法
-        IntegrationManager spyManager = spy(integrationManager);
-        doReturn(mockStatus).when(spyManager).getIntegrationStatus(anyString());
-
-        // 调用 requiresClassLoaderHierarchyChange
-        boolean needsChange = (boolean) invokePrivateMethod(spyManager, "requiresClassLoaderHierarchyChange", "com.ecat:integration-new");
+        boolean needsChange = integrationManager.loader().requiresHierarchyChange("com.ecat:integration-new",
+                new ArrayList<>());
 
         // 验证不需要调整
         assertFalse(needsChange);
@@ -664,24 +636,17 @@ public class IntegrationManagerTest {
 
     /**
      * 测试 requiresClassLoaderHierarchyChange() - null 依赖的情况
+     *
+     * <p>原 spy 形态经 IntegrationStatus.builder().dependencies(null) 造数，builder 把 null
+     * 归一为空列表，谓词实际收到的就是空列表——本形态如实传空列表，行为断言不变。
      */
     @Test
     public void testRequiresClassLoaderHierarchyChange_NullDependencies() throws Exception {
         // 设置 initialDependencyGraph
-        setPrivateField(integrationManager, "initialDependencyGraph", new HashMap<>());
+        integrationManager.loader().initialDependencyGraph = new HashMap<>();
 
-        // 模拟 getIntegrationStatus 返回 - 依赖为 null
-        IntegrationStatus mockStatus = IntegrationStatus.builder()
-                .coordinate("com.ecat:integration-new")
-                .dependencies(null)
-                .build();
-
-        // 使用 spy 来模拟 getIntegrationStatus 方法
-        IntegrationManager spyManager = spy(integrationManager);
-        doReturn(mockStatus).when(spyManager).getIntegrationStatus(anyString());
-
-        // 调用 requiresClassLoaderHierarchyChange
-        boolean needsChange = (boolean) invokePrivateMethod(spyManager, "requiresClassLoaderHierarchyChange", "com.ecat:integration-new");
+        boolean needsChange = integrationManager.loader().requiresHierarchyChange("com.ecat:integration-new",
+                new ArrayList<>());
 
         // 验证不需要调整
         assertFalse(needsChange);
@@ -697,20 +662,10 @@ public class IntegrationManagerTest {
         Map<String, List<String>> testGraph = new HashMap<>();
         testGraph.put("com.ecat:integration-a", Arrays.asList("com.ecat:integration-x"));
         // integration-b 不在 graph 中
-        setPrivateField(integrationManager, "initialDependencyGraph", testGraph);
+        integrationManager.loader().initialDependencyGraph = testGraph;
 
-        // 模拟 getIntegrationStatus 返回 - 同时依赖 a 和 b
-        IntegrationStatus mockStatus = IntegrationStatus.builder()
-                .coordinate("com.ecat:integration-new")
-                .dependencies(Arrays.asList("com.ecat:integration-a", "com.ecat:integration-b"))
-                .build();
-
-        // 使用 spy 来模拟 getIntegrationStatus 方法
-        IntegrationManager spyManager = spy(integrationManager);
-        doReturn(mockStatus).when(spyManager).getIntegrationStatus(anyString());
-
-        // 调用 requiresClassLoaderHierarchyChange
-        boolean needsChange = (boolean) invokePrivateMethod(spyManager, "requiresClassLoaderHierarchyChange", "com.ecat:integration-new");
+        boolean needsChange = integrationManager.loader().requiresHierarchyChange("com.ecat:integration-new",
+                Arrays.asList("com.ecat:integration-a", "com.ecat:integration-b"));
 
         // 验证需要调整（因为 integration-b 需要调整）
         assertTrue(needsChange);
@@ -877,11 +832,16 @@ public class IntegrationManagerTest {
 
         final LoadJarResult stubResult = new LoadJarResult(stubIntegration, mock(URLClassLoader.class));
 
-        // 子类覆盖 instantiateIntegration，跳过真实 jar 加载
+        // 覆写缝已随装载机制迁入 Loader：覆写门面工厂返回 Loader 子类，覆写其包级虚 instantiateIntegration 跳过真实 jar 加载
         IntegrationManager manager = new IntegrationManager(core, integrationRegistry, stateManager) {
             @Override
-            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
-                return stubResult;
+            IntegrationLoader newIntegrationLoader(EcatCore core, IntegrationRegistry registry, IntegrationConfigStore store) {
+                return new IntegrationLoader(core, registry, store) {
+                    @Override
+                    LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
+                        return stubResult;
+                    }
+                };
             }
         };
 
@@ -889,7 +849,7 @@ public class IntegrationManagerTest {
             "integration-stub", false, null, true,
             "com.test.Stub", "com.test", "1.0.0", null, "*");
 
-        IntegrationBase result = (IntegrationBase) invokePrivateMethod(manager, "loadSingleIntegration", info);
+        IntegrationBase result = manager.loader().loadSingleIntegration(info);
 
         assertSame("应返回加载得到的集成实例", stubIntegration, result);
         assertTrue("onInit 必须被调用", onInitCalled[0]);
@@ -905,22 +865,26 @@ public class IntegrationManagerTest {
      */
     @Test
     public void testLoadSingleIntegration_PropagatesInstantiateFailure() throws Exception {
+        // 覆写缝已随装载机制迁入 Loader：覆写门面工厂返回 Loader 子类
         IntegrationManager manager = new IntegrationManager(core, integrationRegistry, stateManager) {
             @Override
-            protected LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
-                throw new RuntimeException("simulated jar load failure");
+            IntegrationLoader newIntegrationLoader(EcatCore core, IntegrationRegistry registry, IntegrationConfigStore store) {
+                return new IntegrationLoader(core, registry, store) {
+                    @Override
+                    LoadJarResult instantiateIntegration(IntegrationInfo info, List<IntegrationInfo> loadOrder) {
+                        throw new RuntimeException("simulated jar load failure");
+                    }
+                };
             }
         };
         IntegrationInfo info = new IntegrationInfo(
             "integration-stub", false, null, true,
             "com.test.Stub", "com.test", "1.0.0", null, "*");
         try {
-            invokePrivateMethod(manager, "loadSingleIntegration", info);
+            manager.loader().loadSingleIntegration(info);
             fail("loadSingleIntegration 应向上抛出实例化异常");
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            assertNotNull(e.getCause());
-            assertTrue("异常原因应为模拟的加载失败", e.getCause() instanceof RuntimeException);
-            assertTrue(e.getCause().getMessage().contains("simulated jar load failure"));
+        } catch (RuntimeException e) {
+            assertTrue("异常原因应为模拟的加载失败", e.getMessage().contains("simulated jar load failure"));
         }
     }
 
@@ -935,7 +899,7 @@ public class IntegrationManagerTest {
         Map<String, List<String>> graph = new HashMap<>();
         List<String> existingDependents = new ArrayList<>(Arrays.asList("com.ecat:integration-saimosen"));
         graph.put("com.ecat:integration-serial", existingDependents);
-        setPrivateField(integrationManager, "initialDependencyGraph", graph);
+        integrationManager.loader().initialDependencyGraph = graph;
 
         // 新启用的 sailhero（coordinate=com.ecat:integration-sailhero）依赖 integration-serial
         DependencyInfo depOnSerial = new DependencyInfo("integration-serial");
@@ -943,10 +907,9 @@ public class IntegrationManagerTest {
             "integration-sailhero", false, Arrays.asList(depOnSerial), true,
             "x", "com.ecat", "2.0.0", null, null);
 
-        invokePrivateMethod(integrationManager, "updateInitialDependencySnapshotForAdded", info);
+        integrationManager.loader().recordLoadedInSnapshot(info);
 
-        @SuppressWarnings("unchecked")
-        Map<String, List<String>> after = (Map<String, List<String>>) getPrivateField(integrationManager, "initialDependencyGraph");
+        Map<String, List<String>> after = integrationManager.loader().initialDependencyGraph;
         assertNotNull(after);
         assertTrue("serial 的 dependent 列表应存在", after.containsKey("com.ecat:integration-serial"));
         assertTrue("应新增 sailhero 为 serial 的 dependent",

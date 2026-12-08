@@ -14,8 +14,6 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -39,8 +37,8 @@ public class PendingAddedStartupFailureMigrationTest {
 
     private File testDir;
     private String originalUserHome;
-    private String originalConfigPath;
     private IntegrationManager manager;
+    private IntegrationRegistry managerRegistry;
 
     @Before
     public void setUp() throws Exception {
@@ -50,21 +48,18 @@ public class PendingAddedStartupFailureMigrationTest {
 
         originalUserHome = System.getProperty("user.home");
         System.setProperty("user.home", testDir.getAbsolutePath());
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        originalConfigPath = (String) configPathField.get(null);
-        configPathField.set(null, new File(testDir, "integrations.yml").getPath());
 
-        manager = new IntegrationManager(mock(EcatCore.class), new IntegrationRegistry(),
-                mock(StateManager.class));
+        // 路径经 5 参构造器注入（自配置存储外迁起路径随 ConfigStore 实例化，static 反射缝已删）；
+        // registry 显式持有引用：装载机制迁入 Loader 起，装载侧（翻态/对账判据）读 Loader 持有的同一实例
+        managerRegistry = new IntegrationRegistry();
+        manager = new IntegrationManager(mock(EcatCore.class), managerRegistry,
+                mock(StateManager.class), new File(testDir, "integrations.yml").getPath(),
+                new File(testDir, "integrations/%s.yml").getPath());
     }
 
     @After
     public void tearDown() throws Exception {
         System.setProperty("user.home", originalUserHome);
-        Field configPathField = IntegrationManager.class.getDeclaredField("INTEGRATIONS_CONFIG_PATH");
-        configPathField.setAccessible(true);
-        configPathField.set(null, originalConfigPath);
         deleteRecursively(testDir);
     }
 
@@ -126,9 +121,8 @@ public class PendingAddedStartupFailureMigrationTest {
     @Test
     public void successfulLoadStillPromotesPendingAddedToRunning() throws Exception {
         writeConfig();
-        IntegrationRegistry registry = new IntegrationRegistry();
-        registry.register(COORDINATE, new LoadedIntegration(integrationInfo()));
-        setRegistry(registry);
+        // 直接注册进 manager 自持 registry（翻态判据读 Loader 侧同一实例）
+        managerRegistry.register(COORDINATE, new LoadedIntegration(integrationInfo()));
 
         invokeUpdateLoadedIntegrationsState();
 
@@ -155,16 +149,9 @@ public class PendingAddedStartupFailureMigrationTest {
         assertTrue(manager.getIntegrationStatus(COORDINATE).isCanRemove());
     }
 
-    private void setRegistry(IntegrationRegistry registry) throws Exception {
-        Field field = IntegrationManager.class.getDeclaredField("integrationRegistry");
-        field.setAccessible(true);
-        field.set(manager, registry);
-    }
-
     private void invokeUpdateLoadedIntegrationsState() throws Exception {
-        Method method = IntegrationManager.class.getDeclaredMethod("updateLoadedIntegrationsState");
-        method.setAccessible(true);
-        method.invoke(manager);
+        // updateLoadedIntegrationsState 已随三段收敛迁 IntegrationLoader（包级），去反射改直调
+        manager.loader().updateLoadedIntegrationsState();
     }
 
     private static IntegrationInfo integrationInfo() {
