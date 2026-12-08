@@ -19,7 +19,7 @@
 
    ```
    <部署根>\
-   ├── ecat-core-4.1.0.jar          ← 实际版本号以 jar 为准
+   ├── ecat-core-<版本>.jar          ← 以实际 jar 文件名为准
    ├── core-java.opts               ← 必须在部署根（见第 3 步）
    ├── deploy\win2003\nssm-install.bat
    ├── logs\                        ← 预先建好（LOG_DIR）
@@ -29,12 +29,12 @@
 2. 用记事本改**部署目录里那份** `nssm-install.bat`（仓库内的不动）的三个变量：
    - `NSSM_EXE` → 本机 nssm.exe 完整路径（64 位系统取 zip 里 `win64\` 目录）；
    - `JAVA_EXE` → 本机 `java.exe` 完整路径；
-   - `ECAT_JAR` → 默认值为 `ecat-core-4.1.0.jar`，按本机实际 jar 文件名核对，不一致就改。
+   - `ECAT_JAR` → 默认值为部署根下的 `ecat-core-<版本>.jar`，按本机实际 jar 文件名核对，不一致就改。
    `SERVICE_NAME`（默认 `ECATCore`）与 `LOG_DIR`（默认 `<部署根>\logs`）一般不动。
 3. 检查部署根 `core-java.opts`（每行一个完整选项，`#` 为注释）：
    - **必须含 `-Dfile.encoding=UTF-8`**（缺了它 supervisor 拒绝判定为配置完整的启动，且日志编码不受控）；
    - **必须把样例里的 `-DLOG_DIR=/opt/ecat/logs` 改成 Windows 路径**（如 `-DLOG_DIR=C:\ecat\logs`，与 LOG_DIR 一致）——样例是 Linux 路径，不改会导致日志落错盘；
-   - 堆数值（`-Xms512m -Xmx512m`）按机器内存调整；缺此文件时 supervisor 显式报错 `core JVM 选项文件不存在: …` 并退避重试（不静默裸起）。
+   - 堆数值（`-Xms512m -Xmx512m`）按机器内存调整；经 bat 安装后路径属显式指定（`AppEnvironmentExtra`），文件缺失或不是普通文件时 supervisor 拒起：按启动失败计数（退避 1s/5s/15s），三振后退 0、服务停住等人（NSSM `AppExit 0 Exit` 不重拉）。
 4. 管理员 PowerShell 执行：`<部署根>\deploy\win2003\nssm-install.bat`，末尾 `nssm status ECATCore` 应输出 `SERVICE_RUNNING`。
 5. 验收三要点（bat 末尾也有提示）：`<部署根>\.ecat-data\` 已生成（不在 system32 下）；`nssm status ECATCore` = `SERVICE_RUNNING`；`logs\core-api.log` 有 `[supervisor]` 行。
 
@@ -53,9 +53,9 @@
 | | |
 |---|---|
 | 操作 | `nssm start ECATCore`（或重启机器后 `sc query ECATCore`，见 W-f） |
-| 预期 | `core-api.log` 依次出现（**四行**，runId/pid 为实际值，version = jar 实际版本）：① `[supervisor] … INFO supervisor 启动 pid=… java=1.8.0_… 启动命令=<jar路径> --supervisor`；② `[supervisor] … INFO RUN runId=<uuid> pid=<core的pid> jar=<jar路径> version=<版本>`；③ `[supervisor] … INFO BOOT_OK runId=<uuid> bootMs=<毫秒> version=<版本>`；④ `[supervisor] … INFO core BOOT_OK（runId=<uuid>），进入 RUNNING` |
+| 预期 | `core-api.log` 依次出现（**五行**，runId/pid 为实际值，version = jar 实际版本）：① `[supervisor] … INFO supervisor 启动 pid=… java=1.8.0_… 启动命令=<jar路径> --supervisor`；② `[supervisor] … INFO core JVM 选项来源=文件 <路径>，共 N 项：[<打码后的选项列表>]`（部署根无文件时本行为 WARN `未找到 core JVM 选项文件 <路径>：core 以 JVM 默认参数启动…`）；③ `[supervisor] … INFO RUN runId=<uuid> pid=<core的pid> jar=<jar路径> version=<版本>`；④ `[supervisor] … INFO BOOT_OK runId=<uuid> bootMs=<毫秒> version=<版本>`；⑤ `[supervisor] … INFO core BOOT_OK（runId=<uuid>），进入 RUNNING` |
 | 再证 | `GET /core-api/integrations` 答 401 或 200（401 = 服务活着待鉴权，都算存活）；`nssm status` = `SERVICE_RUNNING` |
-| 取证 | 四行日志原文截图 + curl/浏览器响应状态码 + 服务状态 |
+| 取证 | 五行日志原文截图 + curl/浏览器响应状态码 + 服务状态 |
 
 ### W-a 杀 core 子进程自愈
 
@@ -95,7 +95,7 @@
 | | |
 |---|---|
 | 操作 | 确认 bat 已设 `Start SERVICE_AUTO_START`，重启机器，登录后不做任何操作 |
-| 预期 | `nssm status` = `SERVICE_RUNNING`；日志有登录前时刻的新 `supervisor 启动` 四行（同 W-d）；API 存活 |
+| 预期 | `nssm status` = `SERVICE_RUNNING`；日志有登录前时刻的新 `supervisor 启动` 五行（同 W-d）；API 存活 |
 | 取证 | 服务状态 + 时间戳早于登录时刻的启动日志 |
 
 ### W-g 非 ASCII 路径（可选）
@@ -103,9 +103,9 @@
 | | |
 |---|---|
 | 操作 | 把部署根挪到含中文的目录（如 `C:\易控测试\`，**不含空格**），重装服务（改 bat 后重跑），重复 W-d |
-| 预期 | 同 W-d 四行；且 `RUN` 行 `jar=` 里的中文路径**完整无截断无乱码**（用 UTF-8 编辑器看文件）；`BOOT_OK version` 正常 |
-| 说明 | Windows 文件 API 走 UTF-16，无 Linux 侧 `sun.jnu.encoding` 那类路径编码坑（`deploy/README.md` §0）；**带空格的路径是另一回事，见 §7 待证点⑤，预期是显式报错而非错起** |
-| 取证 | 新部署根下的 W-d 四行 + `jar=` 行原文 |
+| 预期 | 同 W-d 五行；且 `RUN` 行 `jar=` 里的中文路径**完整无截断无乱码**（用 UTF-8 编辑器看文件）；`BOOT_OK version` 正常 |
+| 说明 | Windows 文件 API 走 UTF-16，无 Linux 侧 `sun.jnu.encoding` 那类路径编码坑（`deploy/README.md` §0）；**带空格的路径是另一回事，见 §7 待证点⑤**（旧版「`sun.java.command` 截断 → 显式报错」机制已不存在，能否跑通以壳层实测为准） |
+| 取证 | 新部署根下的 W-d 五行 + `jar=` 行原文 |
 
 ### W-h 升级期间人工回退被拒（可选，需升级链环境）
 
@@ -131,6 +131,42 @@
 | 预期 | 作废受理（VOIDED → CANCELLED 留台账，reason=作废说明页面原文展示）；**零已提交变更**（无集成被动过）；随后重新发起平台升级可正常受理 |
 | 取证 | 作废回执原文 + 台账行（CANCELLED + reason）+ 重新发起的受理回执 |
 
+### W-j 缺省无文件启动（4.1.1 新行为；控制台手敲）
+
+> 拓扑：经 `nssm-install.bat` 安装后 `ECAT_CORE_JAVA_OPTS_FILE` 必为显式，「部署根无文件」
+> 只能在控制台手敲验证。W-j/K/L/M 四条均不在 `scenarios.ps1` 覆盖范围（脚本逐行等待逻辑
+> 不受影响，免改），纯人工按表执行。
+
+| | |
+|---|---|
+| 操作 | `nssm stop ECATCore`；部署根把 `core-java.opts` 改名为 `core-java.opts.bak`（确认控制台没有 `ECAT_CORE_JAVA_OPTS_FILE`：`echo %ECAT_CORE_JAVA_OPTS_FILE%` 为空即可）；部署根控制台手敲 `java -jar ecat-core-<版本>.jar --supervisor`；测完 Ctrl+C 停、把文件名改回 |
+| 预期 | 依次出现：① `[supervisor] … WARN 未找到 core JVM 选项文件 <部署根>\core-java.opts：core 以 JVM 默认参数启动（等价于不带任何 JVM 参数）。…`；② `RUN`；③ `BOOT_OK`；④ `core BOOT_OK（runId=…），进入 RUNNING`。WARN 不是失败：无 `CORE_FAILED`、进程不退出 |
+| 取证 | WARN + RUN + BOOT_OK 行原文（对照 W-d 五行：第 ② 行由 INFO 来源行换成 WARN 提醒行） |
+
+### W-k 带 BOM 的选项文件（控制台手敲）
+
+| | |
+|---|---|
+| 操作 | 部署根把 `core-java.opts` 暂换成**带 UTF-8 BOM** 的版本（内容含 `-Dfile.encoding=UTF-8` 与一行 `-Dstub.marker=<随机串>`；VS Code 存为「UTF-8 with BOM」）；控制台手敲 `java -jar … --supervisor`；测完还原原文件 |
+| 预期 | `[supervisor] … INFO core JVM 选项来源=文件 <路径>，共 2 项：[-Dfile.encoding=UTF-8, -Dstub.marker=***]`（BOM 被剥、打码生效）→ `RUN` → `BOOT_OK` |
+| 取证 | INFO 行原文（打码后的选项列表逐项核对）+ `BOOT_OK` |
+
+### W-l NSSM 形态下选项文件被删 / 换目录 / 断链（拒起三振退 0）
+
+| | |
+|---|---|
+| 操作 | 服务正常后 `nssm stop ECATCore`；对 bat `AppEnvironmentExtra` 指向的路径做三变体（每个变体测完还原）：a) 删除 `core-java.opts`；b) 原位换成同名**目录**；c) 换成**断链**（`New-Item -ItemType SymbolicLink` 指向不存在目标；无符号链接权限则用 junction 指向已删目录）；每个变体 `nssm start ECATCore` 观察一轮 |
+| 预期 | error 行（a=`core JVM 选项文件不存在: <路径>（已由 ECAT_CORE_JAVA_OPTS_FILE 指定，须存在）`；b/c=`core JVM 选项文件不是普通文件: <路径>`）→ 退避 1s/5s/15s 计失败 → 第 4 次 `CORE_FAILED … 连续失败 4 次超过三振上限 3` → supervisor 退 0，`nssm status` = `SERVICE_STOPPED` **不再被重拉**（`AppExit 0 Exit` 生效） |
+| 取证 | 每变体的报错行 + `CORE_FAILED` 行原文 + 服务终态（三组各自取证） |
+
+### W-m UTF-16 选项文件（PowerShell 5.1 `>` 生成形态；控制台手敲）
+
+| | |
+|---|---|
+| 操作 | PowerShell 5.1 在部署根执行 `'a' > core-java.opts`（PS 5.1 的 `>` 缺省即 UTF-16——生产易踩形态；先备份原文件，测完还原）；控制台手敲 `java -jar … --supervisor` |
+| 预期 | `[supervisor] … ERROR core JVM 选项文件不是 UTF-8 编码（疑似 UTF-16），请存为 UTF-8: <路径>`（字节层判定、解码前拒绝）→ 按启动失败计数三振（退避 1s/5s/15s，全程约 30s）→ supervisor 退 0，控制台形态无人重拉、进程自己退出 |
+| 取证 | 报错行原文 + 退出前最后一条 `CORE_FAILED` 摘要行 | |
+
 ## 5. Windows 特有待证点（Linux 已证、Windows 待证——本包重点）
 
 | # | 待证点 | 背景 | 取证方法 |
@@ -139,7 +175,7 @@
 | ② | supervisor 被杀后 `AppKillProcessTree` 是否把 core 一并清掉 | Windows 侧预期是**硬杀、没有优雅窗**（设计 §8 已接受边界）；但也可能 core 先因 stdin EOF 自退（优雅）。两条路径最终态都对，要记录实际走了哪条 | W-e：观察旧 core 进程消失时刻与消失前最后日志（有无完整 `SHUTDOWN_SEQUENCE_COMPLETE`）；记录「树杀 / EOF 自退」结论 |
 | ③ | 中文 Windows（代码页 936）下协议行是否仍正确 | 协议按 UTF-8 字节走管道，两端显式 UTF-8（stdin/stdout 编解码均 `StandardCharsets.UTF_8`，与系统代码页无关）；`-Dfile.encoding=UTF-8` 在服务启动行与 `core-java.opts` 两边都有 | W-a/W-b 的决策行、W-g 的中文路径在 UTF-8 编辑器下读 `core-api.log` 是否逐字正确；控制台 `type` 乱码仅是显示问题，不算失败 |
 | ④ | 服务停止时 JVM 实际退出码 | Windows 无 systemd `SuccessExitStatus` 机制，退出码只进记录 | W-c：`sc query ECATCore` 的 WIN32_EXIT_CODE / 事件查看器，仅记录 |
-| ⑤ | 带空格的部署根路径 | `sun.java.command` 是空格拼接的展示串，路径带空格时首段截断——**预期 supervisor 启动即显式报错退 1**：`[supervisor] … ERROR core 启动规格无法解析: 无法从启动命令定位 core jar（当前 jar = 安装件自身），sun.java.command=…`，且 NSSM `AppExit Default Restart` 会反复重拉（服务反复重启）。这是**已知接受的边界**（`CoreLaunchSpec.java:39-43` 注释明示），测出记录即可，不要求修复；部署规范 = 路径不含空格 | 建一个带空格目录装一份，观察报错行原文与重启行为，取证后卸掉 |
+| ⑤ | 带空格的部署根路径 | 旧版「`sun.java.command` 空格截断 → supervisor 启动即显式报错」机制已不存在：supervisor 侧 jar 定位走指针 current / 自身 CodeSource（URL→URI→Path 规范解码，带空格路径原样还原），`sun.java.command` 只用于收集 `--supervisor` 后透传参数（有损，不承载路径）。带空格路径能否跑通取决于壳层（NSSM 启动行参数拼接），实测以记录为准 | 建一个带空格目录装一份，观察能否正常起核、`RUN` 行 `jar=` 路径是否完整，取证后卸掉 |
 | ⑥ | 开机自启 | bat 的 `Start SERVICE_AUTO_START` | W-f |
 
 ## 6. 结果回传方式
@@ -163,20 +199,20 @@
 
 | # | API / 能力 | 用途 | 依据（path:line） | Win7 判定 | 注意点 |
 |---|---|---|---|---|---|
-| 1 | `ProcessBuilder.Redirect.INHERIT`（stderr） | core 的 stderr 直通不经 supervisor | `Supervisor/CoreProcess.java:60` | 可用（JDK 7+） | NSSM 形态下「继承」落到 nssm 的重定向句柄 → core stderr 应汇入 `core-stderr.log`；Windows 实测待证（W-c 顺带看） |
-| 2 | `Process.waitFor(long, TimeUnit)` | 限时等 core 退出（1s 轮询 / 110s 停机窗） | `Supervisor/CoreProcess.java:72`、`SupervisorShutdownHook.java:41` | 可用（JDK 8） | Windows 底层 WaitForSingleObject，Win7 原生 |
-| 3 | `Process.destroy()` / `destroyForcibly()` | 卡死/超时强杀 | `Supervisor/CoreProcess.java:97-104` | 可用（JDK 8） | **Windows 上两者都 = TerminateProcess**（JDK8 on Windows 无 SIGTERM 语义）：kill() 的 destroy→5s 宽限在 Windows 实际是立即硬杀，HUNG/BOOT_TIMEOUT 场景预期 core 立即死、无优雅窗——与 W-a 的 taskkill 行为同构，属预期 |
-| 4 | `URLClassLoader`（parent=null） | 引导层从当前 jar 加载 supervisor 实现 | `SupervisorBootstrap.java:49-50` | 可用（JDK 1.2+） | 无扩展依赖 |
-| 5 | `ManagementFactory.getRuntimeMXBean().getName()` | 取自身 PID（"pid@host" 格式） | `Supervisor/SupervisorMain.java:52-56`、`Supervision/CoreSidecar.java:280-284` | 可用（JDK 1.5+） | HotSpot 系（含 Zulu 8）恒为 `pid@host`；解析失败会显式炸，不会静默错 |
-| 6 | `java.home + bin\java.exe` | 用同一套 JDK 起 core | `Supervisor/CoreLaunchSpec.java:143-151`（`File.separator` + `os.name` 含 `win` 判定 → `java.exe`） | 可用 | java.exe 不存在显式报错 `java 可执行文件不存在: …` |
-| 7 | 系统属性 `sun.java.command` / `java.class.path` | 定位自身 jar / 上报身份 | `Supervisor/CoreLaunchSpec.java:158-168`、`Supervision/CoreSidecar.java:290-299` | 可用（HotSpot 系属性，Zulu 8 具备） | `-jar` 形态首段 = jar 路径；**带空格路径被空格拼接截断 → 显式报错**（待证点⑤，`CoreLaunchSpec.java:39-43` 注释明示的接受边界） |
-| 8 | 文件读取（仅 `core-java.opts`） | core JVM 选项 | `Supervisor/CoreLaunchSpec.java:119-140`（显式 UTF-8 解码，逐行，不按空白切分） | 可用 | 缺文件/不可读显式炸并带路径，不静默 |
+| 1 | `ProcessBuilder.Redirect.INHERIT`（stderr） | core 的 stderr 直通不经 supervisor | `Supervisor/CoreProcess.java:63` | 可用（JDK 7+） | NSSM 形态下「继承」落到 nssm 的重定向句柄 → core stderr 应汇入 `core-stderr.log`；Windows 实测待证（W-c 顺带看） |
+| 2 | `Process.waitFor(long, TimeUnit)` | 限时等 core 退出（1s 轮询 / 110s 停机窗） | `Supervisor/CoreProcess.java:80-81`、`SupervisorShutdownHook.java:80` | 可用（JDK 8） | Windows 底层 WaitForSingleObject，Win7 原生 |
+| 3 | `Process.destroy()` / `destroyForcibly()` | 卡死/超时强杀 | `Supervisor/CoreProcess.java:106-110` | 可用（JDK 8） | **Windows 上两者都 = TerminateProcess**（JDK8 on Windows 无 SIGTERM 语义）：kill() 的 destroy→5s 宽限在 Windows 实际是立即硬杀，HUNG/BOOT_TIMEOUT 场景预期 core 立即死、无优雅窗——与 W-a 的 taskkill 行为同构，属预期 |
+| 4 | `URLClassLoader`（parent=null） | 引导层从当前 jar 加载 supervisor 实现 | `SupervisorBootstrap.java:199-200` | 可用（JDK 1.2+） | 无扩展依赖 |
+| 5 | `ManagementFactory.getRuntimeMXBean().getName()` | 取自身 PID（"pid@host" 格式） | `Supervisor/SupervisorMain.java:168-172`、`Supervision/CoreSidecar.java:399-403` | 可用（JDK 1.5+） | HotSpot 系（含 Zulu 8）恒为 `pid@host`；解析失败会显式炸，不会静默错 |
+| 6 | `java.home + bin\java.exe` | 用同一套 JDK 起 core | `Supervisor/CoreLaunchSpec.java:245-253`（`File.separator` + `os.name` 含 `win` 判定 → `java.exe`） | 可用 | java.exe 不存在显式报错 `java 可执行文件不存在: …` |
+| 7 | 系统属性 `sun.java.command` / `java.class.path` | supervisor 收集 `--supervisor` 后的透传参数；core 端报自身 jar / 身份 | `Supervisor/CoreLaunchSpec.java:286-306`、`Supervision/CoreSidecar.java:399-416` | 可用（HotSpot 系属性，Zulu 8 具备） | 空格拼接的展示串、有损：supervisor **不再用它定位 core jar**（jar 走指针 current / 自身 CodeSource，URL→URI→Path 规范解码，带空格路径原样还原，见待证点⑤）；core 端 `-jar` 形态首段 = jar 路径，仅作上报 |
+| 8 | 文件读取（仅 `core-java.opts`） | core JVM 选项（来源 = 文件 / 默认） | `Supervisor/CoreLaunchSpec.java:139-156`（取参规则）、`:209-242`（显式 UTF-8 解码，逐行，不按空白切分；BOM / UTF-16 字节层判定） | 可用 | 部署根无文件 = JVM 默认参数启动（WARN，不算失败）；显式指定缺失 / 非普通文件 / UTF-16 拒起并带路径，不静默 |
 | 9 | `java.time.LocalDateTime` + `DateTimeFormatter.ISO_LOCAL_DATE_TIME` | 事件行时间戳 | `Supervisor/SupervisorLog.java:39` | 可用（JDK 8） | 本地时区 |
-| 10 | 反射 + 线程上下文类加载器 | 薄壳分流（不引 logback 进 supervisor JVM） | `EcatLauncher.java:38-55`、`SupervisorBootstrap.java:51-60` | 可用 | — |
-| 11 | `Runtime.addShutdownHook` / `Runtime.halt(int)` | 停机链 / 崩溃缝 | `Supervisor/SupervisorMain.java:47`、`:36` | 可用 | Windows 控制台事件（CTRL_C/CTRL_CLOSE）触发 hook——正是待证点① |
-| 12 | `ProcessBuilder.environment().put` | 注入 `ECAT_SUPERVISOR=1` / `ECAT_RUN_ID` | `Supervisor/CoreProcess.java:61-62` | 可用 | — |
-| 13 | 管道显式 UTF-8 编解码 | 协议行与 STOP 控制行 | `Supervisor/CoreChannel.java:78`（stdin 写）、`Supervisor/ProtocolReader.java:54-55`（stdout 读）、`Supervision/CoreSidecar.java:242-243`（控制行读） | 可用 | 与系统代码页无关——待证点③的机制依据 |
-| 14 | 心跳 10s / 阈值默认 | HB 每 10s；60s 判 HUNG、180s boot、110s 停机、1s/5s/15s 退避、三振 | `EcatCore.java:274`、`Supervisor/SupervisorConfig.java:59-62` | 可用 | 阈值可经 `ecat.supervisor.*` 系统属性覆盖（本测试包不改） |
+| 10 | 反射 + 线程上下文类加载器 | 薄壳分流（不引 logback 进 supervisor JVM） | `EcatLauncher.java:40-42`、`SupervisorBootstrap.java:199-206` | 可用 | — |
+| 11 | `Runtime.addShutdownHook` / `Runtime.halt(int)` | 停机链 / 崩溃缝 | `Supervisor/SupervisorMain.java:102`、`:50-51` | 可用 | Windows 控制台事件（CTRL_C/CTRL_CLOSE）触发 hook——正是待证点① |
+| 12 | `ProcessBuilder.environment().put` | 注入 `ECAT_SUPERVISOR=1` / `ECAT_RUN_ID` | `Supervisor/CoreProcess.java:64` | 可用 | — |
+| 13 | 管道显式 UTF-8 编解码 | 协议行与 STOP 控制行 | `Supervisor/CoreChannel.java:91`（stdin 写）、`Supervisor/ProtocolReader.java:55`（stdout 读）、`Supervision/CoreSidecar.java:357`（控制行读） | 可用 | 与系统代码页无关——待证点③的机制依据 |
+| 14 | 心跳 10s / 阈值默认 | HB 每 10s；60s 判 HUNG、180s boot、110s 停机、1s/5s/15s 退避、三振 | `EcatCore.java:276-279`、`Supervisor/SupervisorConfig.java:91-97` | 可用 | 阈值可经 `ecat.supervisor.*` 系统属性覆盖（本测试包不改） |
 
 ## 9. 脚本用法
 

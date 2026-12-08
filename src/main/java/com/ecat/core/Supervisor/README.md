@@ -48,7 +48,8 @@ systemd / NSSM / 脚本
 | 协议 | `Protocol/ProtocolCodec` `Protocol/ExitReason` `Protocol/ControlLine` | 两侧共用的编解码与契约类型，只依赖 `java.*` |
 | 判定 | `ExitDeclaration` `TerminationCause` `HeartbeatWatchdog` `BootOkAwait` | 宣告是什么、是否 supervisor 主动终止、心跳停没停、启动完成没 |
 | 决策 | `SupervisorPolicy` `BackoffSchedule` `UpgradeSwitch` | **纯函数**：(宣告, 连续失败数) → 重起 / 停 / 切换；1s / 5s / 15s。`UpgradeSwitch` = 切换状态机（翻转 / 回退结果 `RollbackResult` / 启动续验判定 `ResumeDecision`） |
-| 主体 | `SupervisorMain` `SupervisorLoop` `SupervisorShutdownHook` `SupervisorLog` | 入口、状态机（唯一持状态的线程）、收信号后停 core 再退、`[supervisor]` 事件行 |
+| 主体 | `SupervisorMain` `SupervisorLoop` `SupervisorShutdownHook` `SupervisorLog` | 入口、状态机（唯一持状态的线程）、收信号后停 core 再退、`[supervisor]` 事件行；起核前打一行 JVM 选项来源 |
+| 规格 | `CoreLaunchSpec` | core 启动规格装配：解析选项文件并判定来源（文件 / 默认），解析失败显式炸带路径 |
 | 入口 / 引导（冻结） | `EcatLauncher` `SupervisorBootstrap`（包根） | 分流；`--supervisor` 时从当前 jar 加载 supervisor 实现 |
 | core 端 | `Supervision/CoreSidecar` | 受护模式下报 RUN、发心跳、读 STOP、宣告退出 |
 
@@ -90,7 +91,7 @@ core → supervisor（stdout，行首 \u0001）              supervisor → core
 
 ## 4. 流程
 
-**① 开机**：壳 → `EcatLauncher` → `SupervisorMain` 先装 shutdown hook（任何耗时动作之前）→ 读 core JVM 选项 → `runId=UUID` → 起 core（stdin / stdout = PIPE，stderr = INHERIT）→ 启泵。core 的 `CoreSidecar` 报 RUN、起心跳线程与 stdin 读线程 → preflight → 装配 → 加载集成 → `runPostLoadPhase` → BOOT_OK → 装 hook → 常驻。supervisor 收到 BOOT_OK（runId 对得上）→ RUNNING；180s 没等到按 STARTUP_FAILED。
+**① 开机**：壳 → `EcatLauncher` → `SupervisorMain` 先装 shutdown hook（任何耗时动作之前）→ 读 core JVM 选项并打一行来源（每轮都做，`RUN` 行之前；取参规则见 §5「core JVM 选项取参规则」）→ `runId=UUID` → 起 core（stdin / stdout = PIPE，stderr = INHERIT）→ 启泵。core 的 `CoreSidecar` 报 RUN、起心跳线程与 stdin 读线程 → preflight → 装配 → 加载集成 → `runPostLoadPhase` → BOOT_OK → 装 hook → 常驻。supervisor 收到 BOOT_OK（runId 对得上）→ RUNNING；180s 没等到按 STARTUP_FAILED。
 
 **② 运行中**：core 每 10 秒一行 HB；supervisor 只记「最近一条心跳何时到」。core 的日志经泵原样转发，`core-api.log` 只多出 `[supervisor]` 事件行。
 
@@ -135,7 +136,9 @@ core → supervisor（stdout，行首 \u0001）              supervisor → core
 | 终端前台 | `java -jar ecat-core.jar --supervisor` | 有，关终端全退 |
 | 纯 core | `java -jar ecat-core.jar` | **无**，与今天一字不差 |
 
-systemd unit 要点：`Type=simple`、`WorkingDirectory=部署根`、`ExecStart=java -Xmx16m -Xss256k -jar ecat-core.jar --supervisor`、`KillMode=control-group`、`TimeoutStopSec=130`、`StartLimitIntervalSec=300` + `StartLimitBurst=5`（确定性配置错误退 1 重拉到限流停机等人，不做无限循环）、`SuccessExitStatus=143 75`、`RestartForceExitStatus=75`、`Restart=on-failure`、`RestartSec=5`。NSSM 要点：启动参数改 `--supervisor`，`AppExit 0 Exit`（不设则 NSSM 对退出码 0 同样重拉，「三振等人工」失效）+ `AppExit Default Restart` 管 1/75，`AppStopMethodConsole 110000`，其余不动。core 的 JVM 选项放部署根 `core-java.opts`（每行一个，路径由 `ECAT_CORE_JAVA_OPTS_FILE` 指定）。
+systemd unit 要点：`Type=simple`、`WorkingDirectory=部署根`、`ExecStart=java -Xmx16m -Xss256k -jar ecat-core.jar --supervisor`、`KillMode=control-group`、`TimeoutStopSec=130`、`StartLimitIntervalSec=300` + `StartLimitBurst=5`（supervisor 自身配置非法退 1 重拉到限流停机等人，不做无限循环；core 启动规格解析失败不在此列——按启动失败计数、三振退 0 等人工）、`SuccessExitStatus=143 75`、`RestartForceExitStatus=75`、`Restart=on-failure`、`RestartSec=5`。NSSM 要点：启动参数改 `--supervisor`，`AppExit 0 Exit`（不设则 NSSM 对退出码 0 同样重拉，「三振等人工」失效）+ `AppExit Default Restart` 管 1/75，`AppStopMethodConsole 110000`，其余不动。core 的 JVM 选项放部署根 `core-java.opts`（每行一个，路径由 `ECAT_CORE_JAVA_OPTS_FILE` 指定）。
+
+**core JVM 选项取参规则**：环境变量 `ECAT_CORE_JAVA_OPTS_FILE` 非空白 = 显式指定（值裁首尾空白后使用）；否则缺省 = 部署根 `core-java.opts`。部署根有可读普通文件 → 逐行读取（UTF-8，一行一个完整选项；UTF-16 记号在字节层拒起、UTF-8 BOM 只在文件开头剥一次）并在每轮 `RUN` 行之前打一行来源：有内容 = INFO（值打码——`-X` 开头且不含空白的原样，其余含 `=` 的只留 `=` 前键名、值换 `***`；打码只作用于 supervisor 行与本规格的文本表示——例外：core 的 JVM 拒绝某个选项时会把原串回显到 stderr（继承到 supervisor 的 stderr），与来源行同落一个日志）；文件为空或只有注释 = WARN「文件为空」。部署根没有该文件（且未显式指定）→ 来源 = 默认，core 以 JVM 默认参数启动（WARN 一行提醒，不算失败、不计失败数）。显式指定而路径字符串非法（同样按启动失败处理，不放任 `InvalidPathException` 逃出规格源）或文件缺失，或缺省位置该路径上是目录 / 断链，或文件是 UTF-16 编码 → 拒起：与起不了进程同罪，按启动失败计数（退避 1s/5s/15s，第 4 次 `CORE_FAILED` 后退 0 等人工），不存在「退 1 被壳重拉」。
 
 ## 6. 不做与边界
 

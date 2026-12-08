@@ -5,17 +5,18 @@ import java.lang.management.ManagementFactory;
 import java.net.URISyntaxException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.List;
 import java.util.Map;
 
 /**
  * supervisor 形态入口（{@code --supervisor}）：启动日志（带 ABI）→ 解析配置 → 崩溃缝 → 读指针
- * （启动续验）→ 解析启动规格源 → 建 loop → 装 BOOT_OK 回写与停机 hook（任何耗时动作之前）→
- * 跑状态机。
+ * （启动续验）→ 解析启动规格源（每轮；起核前打一行 JVM 选项来源，见 {@link #announceJvmOptions}）
+ * → 建 loop → 装 BOOT_OK 回写与停机 hook（任何耗时动作之前）→ 跑状态机。
  *
  * <p>冻结 ABI：{@code public static int run(String[])}——引导层
  * {@link com.ecat.core.SupervisorBootstrap} 只认这个签名（改它 = 整包重装）。
  * {@code coreArgs} 参数位是 ABI 的一部分但本实现不解释它：core 的透传参数由
- * {@link CoreLaunchSpec#forCurrentJar} 从 {@code sun.java.command} 单一路径解析（与启动规格
+ * {@link CoreLaunchSpec#forJar} 从 {@code sun.java.command} 单一路径解析（与启动规格
  * 同源），两处解析不会漂移。
  */
 public final class SupervisorMain {
@@ -65,7 +66,8 @@ public final class SupervisorMain {
             return SupervisorLoop.STOPPED_EXIT_CODE;
         }
         // 每轮规格源 = 重读指针 current（§4.5）：指针翻转后下一轮自动用新 jar。
-        // 首轮解析失败的形态与后续轮一致（loop 按启动失败计数），这里只装配不预检
+        // 首轮解析失败的形态与后续轮一致（loop 按启动失败计数），这里只装配不预检；
+        // 装配成功后打一行「选项来源」（RUN 行之前），排障可直接看到本轮 core 带了什么参数
         Map<String, String> env = System.getenv();
         SupervisorLoop loop = new SupervisorLoop(config, () -> {
             String current;
@@ -78,7 +80,9 @@ public final class SupervisorMain {
                 // 引导层记账必写 current；走到这里说明指针文件在两步之间被外部删改——真实故障显式炸
                 throw new IllegalStateException("指针缺 current（未经引导层记账或文件被外部清改）");
             }
-            return CoreLaunchSpec.forJar(Paths.get(current), env);
+            CoreLaunchSpec spec = CoreLaunchSpec.forJar(Paths.get(current), env);
+            announceJvmOptions(spec);
+            return spec;
         }, CoreProcess::start, System::currentTimeMillis, Thread::sleep, upgradeSwitch);
         if (resume.kind == UpgradeSwitch.ResumeDecision.Kind.VERIFY) {
             loop.presetVerification(resume.plan);
@@ -97,6 +101,37 @@ public final class SupervisorMain {
         SupervisorShutdownHook hook = new SupervisorShutdownHook(loop, config);
         Runtime.getRuntime().addShutdownHook(new Thread(hook, "ecat-supervisor-shutdown"));
         return loop.run();
+    }
+
+    /**
+     * 起核前打出「core JVM 选项来源与内容」一行（每轮一次，与选项文件每轮重读同频，RUN 行之前）：
+     * 排障时直接可见本轮 core 实际带了什么参数、从哪来。FILE 有内容 = INFO；文件为空与缺省
+     * 无文件 = WARN（前者更像手误、后者是缺省启动的正式提醒）。内容经打码视图——参数值里
+     * 可能带口令，日志不能成为泄漏面。DIRECT 规格属装配错误（生产装配经工厂必带 FILE/DEFAULT），
+     * 遇到即抛，不静默跳过。
+     */
+    static void announceJvmOptions(CoreLaunchSpec spec) {
+        if (spec.getOptsSource() == CoreLaunchSpec.OptsSource.DIRECT) {
+            throw new IllegalStateException("起核装配拿到未经解析的规格（来源 DIRECT）："
+                    + "生产规格必须经 CoreLaunchSpec 解析流程取得来源");
+        }
+        if (spec.getOptsSource() == CoreLaunchSpec.OptsSource.FILE) {
+            List<String> options = spec.getJvmOptions();
+            if (options.isEmpty()) {
+                SupervisorLog.warn("core JVM 选项文件为空: " + spec.getOptsPath()
+                        + "：core 以 JVM 默认参数启动。生产部署请在该文件写入 JVM 配方"
+                        + "（样例见源码仓 deploy/core-java.opts）");
+            } else {
+                SupervisorLog.info("core JVM 选项来源=文件 " + spec.getOptsPath()
+                        + "，共 " + options.size() + " 项：" + spec.maskedOptionsForLog());
+            }
+        } else {
+            SupervisorLog.warn("未找到 core JVM 选项文件 " + spec.getOptsPath()
+                    + "：core 以 JVM 默认参数启动（等价于不带任何 JVM 参数）。需调参请创建该文件"
+                    + "（每行一个选项，UTF-8），或用 " + CoreLaunchSpec.OPTS_FILE_ENV
+                    + " 指定路径；生产部署请提供该文件。"
+                    + "注意启动命令上 -jar 之前的参数只作用于 supervisor，不会传给 core");
+        }
     }
 
     /**

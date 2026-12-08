@@ -181,6 +181,12 @@ public class SupervisorSwitchSubprocessIT {
         Process supervisor;
 
         Scene(String name, String seedCurrent, String seedVersion) throws IOException {
+            this(name, seedCurrent, seedVersion, true);
+        }
+
+        /** writeEmptyOptsFile=false = 控制台手敲形态的部署根（无选项文件，缺省路径按无文件解析）。 */
+        Scene(String name, String seedCurrent, String seedVersion, boolean writeEmptyOptsFile)
+                throws IOException {
             dir = new File(System.getProperty("java.io.tmpdir"),
                     "sup-switch-" + name + "-" + System.nanoTime());
             if (!dir.mkdirs()) {
@@ -189,7 +195,9 @@ public class SupervisorSwitchSubprocessIT {
             sceneDirs.add(dir);
             pointer = dir.toPath().resolve("pointer.properties");
             opts = dir.toPath().resolve("core-java.opts");
-            Files.write(opts, new byte[0]);
+            if (writeEmptyOptsFile) {
+                Files.write(opts, new byte[0]);
+            }
             stdout = dir.toPath().resolve("supervisor.out");
             SupervisorPointer seed = SupervisorPointer.fresh(pointer);
             seed.setCurrent(seedCurrent);
@@ -197,8 +205,27 @@ public class SupervisorSwitchSubprocessIT {
             seed.store();
         }
 
-        /** 起 supervisor：core 参数（桩行为）经 --supervisor 透传链到达桩。 */
+        /** 起 supervisor：core 参数（桩行为）经 --supervisor 透传链到达桩；env 显式指向场景 opts 文件（生产模板形态）。 */
         void startSupervisor(String haltAt, String... coreArgs) throws IOException {
+            start(haltAt, opts.toString(), false, false, coreArgs);
+        }
+
+        /**
+         * 控制台手敲形态（缺省路径无环境变量）：不设 ECAT_CORE_JAVA_OPTS_FILE——
+         * ProcessBuilder 继承父环境，必须显式 remove 才是真「未设置」。
+         */
+        void startSupervisorConsoleForm(String haltAt, String... coreArgs) throws IOException {
+            start(haltAt, null, true, false, coreArgs);
+        }
+
+        /** 显式指定但指向不存在的路径（显式缺失拒起形态）；退避压到亚秒让三振快速走完。 */
+        void startSupervisorExplicitMissingOpts(String haltAt, String missingOptsPath,
+                String... coreArgs) throws IOException {
+            start(haltAt, missingOptsPath, false, true, coreArgs);
+        }
+
+        private void start(String haltAt, String optsEnvPath, boolean removeOptsEnv,
+                boolean compressedBackoff, String... coreArgs) throws IOException {
             List<String> command = new ArrayList<>(Arrays.asList(
                     javaExecutable, "-Xmx64m",
                     "-Decat.supervisor.pointer=" + pointer,
@@ -208,6 +235,10 @@ public class SupervisorSwitchSubprocessIT {
                     "-Decat.supervisor.killGraceMs=300",
                     "-Decat.supervisor.pollIntervalMs=250",
                     "-Decat.supervisor.rollbackRetryBackoffMs=0,0,0"));
+            if (compressedBackoff) {
+                // 长度 3 = 三振上限：真实退避 1s/5s/15s 压到 100ms 档，三振全程亚秒
+                command.add("-Decat.supervisor.backoffMs=100,100,100");
+            }
             if (haltAt != null && !haltAt.isEmpty()) {
                 command.add("-Decat.supervisor.haltAt=" + haltAt);
             }
@@ -216,7 +247,11 @@ public class SupervisorSwitchSubprocessIT {
             command.addAll(Arrays.asList(coreArgs));
             ProcessBuilder builder = new ProcessBuilder(command);
             builder.directory(dir);
-            builder.environment().put("ECAT_CORE_JAVA_OPTS_FILE", opts.toString());
+            if (removeOptsEnv) {
+                builder.environment().remove("ECAT_CORE_JAVA_OPTS_FILE");
+            } else {
+                builder.environment().put("ECAT_CORE_JAVA_OPTS_FILE", optsEnvPath);
+            }
             builder.redirectOutput(stdout.toFile());
             builder.redirectErrorStream(true);
             supervisor = builder.start();
@@ -421,5 +456,64 @@ public class SupervisorSwitchSubprocessIT {
         scene.awaitLog("新核自判不可用（UPGRADE_ROLLBACK），执行回退");
         scene.awaitLog("STUB_STDIN:CONTEXT lastSwitch=FAILED planId=plan-s5");
         assertTrue("回退后旧核（第二化身，计划作废）必须常驻", scene.supervisor.isAlive());
+    }
+
+    // ---- W1：JVM 选项缺省启动（控制台手敲形态，经真引导层与真 loop 的端到端）----
+
+    /** ① 无环境变量、部署根无选项文件 → WARN 提醒行，随后 core 照常 RUN / BOOT_OK（行序 indexOf）。 */
+    @Test
+    public void w1_noEnvNoOptsFileStartsCoreWithJvmDefaults() throws Exception {
+        Scene scene = new Scene("w1a", v1Jar.toAbsolutePath().normalize().toString(), "1.0.0", false);
+        scene.startSupervisorConsoleForm(null, "hb=100", "boot=100");
+
+        scene.awaitLog("未找到 core JVM 选项文件");
+        scene.awaitLog("RUN runId=");
+        scene.awaitLog("BOOT_OK runId=");
+        String logs = scene.logs();
+        int warnAt = logs.indexOf("未找到 core JVM 选项文件");
+        int runAt = logs.indexOf("RUN runId=");
+        int bootAt = logs.indexOf("BOOT_OK runId=");
+        assertTrue("WARN 提醒必须先于起核（RUN 行）: " + logs, warnAt >= 0 && runAt > warnAt);
+        assertTrue("WARN 提醒必须先于 BOOT_OK: " + logs, bootAt > warnAt);
+        await("缺省形态下 core 正常常驻").during(2, TimeUnit.SECONDS)
+                .atMost(TIMEOUT_SECONDS, TimeUnit.SECONDS).until(scene.supervisor::isAlive);
+    }
+
+    /** ② 无环境变量、带 BOM 的选项文件 → INFO 行含打码后的内容（证「内容」不只是「来源」），core 照常起。 */
+    @Test
+    public void w1_bomOptsFileAnnouncedMaskedAndCoreBoots() throws Exception {
+        Scene scene = new Scene("w1b", v1Jar.toAbsolutePath().normalize().toString(), "1.0.0", false);
+        String marker = "-Dstub.marker=it-" + java.util.UUID.randomUUID();
+        byte[] bom = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+        byte[] content = (marker + "\n").getBytes(StandardCharsets.UTF_8);
+        byte[] withBom = new byte[bom.length + content.length];
+        System.arraycopy(bom, 0, withBom, 0, bom.length);
+        System.arraycopy(content, 0, withBom, bom.length, content.length);
+        Files.write(scene.opts, withBom);
+        scene.startSupervisorConsoleForm(null, "hb=100", "boot=100");
+
+        scene.awaitLog("-Dstub.marker=***");
+        scene.awaitLog("RUN runId=");
+        scene.awaitLog("BOOT_OK runId=");
+        String logs = scene.logs();
+        int announceAt = logs.indexOf("-Dstub.marker=***");
+        int runAt = logs.indexOf("RUN runId=");
+        assertTrue("来源行必须先于起核: " + logs, announceAt >= 0 && runAt > announceAt);
+        assertTrue("BOM 必须剥掉、选项值必须打码（原值不得入日志）: " + logs, !logs.contains(marker));
+    }
+
+    /** ③ 环境变量指向不存在的路径 → 显式缺失拒起：三振退 0（等人工，不被壳重拉），日志含 CORE_FAILED 与「须存在」。 */
+    @Test
+    public void w1_explicitMissingOptsFileTripsCoreFailedAndExitsZero() throws Exception {
+        Scene scene = new Scene("w1c", v1Jar.toAbsolutePath().normalize().toString(), "1.0.0");
+        String missing = new File(scene.dir, "no-such-core-java.opts").getPath();
+        scene.startSupervisorExplicitMissingOpts(null, missing, "hb=100", "boot=100");
+
+        await("三振退 0（等人工）").atMost(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .until(() -> !scene.supervisor.isAlive());
+        assertEquals("显式缺失拒起必须退 0（退 1 会被 NSSM 无限重拉）", 0, scene.supervisor.exitValue());
+        scene.awaitLog("CORE_FAILED");
+        scene.awaitLog("本轮启动规格解析失败");
+        scene.awaitLog("须存在");
     }
 }

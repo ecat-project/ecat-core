@@ -97,7 +97,7 @@ cd ecat-core
 mvn clean package
 
 # 运行
-java -jar target/ecat-core-1.0.0.jar
+java -jar target/ecat-core-<版本>.jar
 ```
 
 ### IDE 直启调试
@@ -123,7 +123,7 @@ java -jar target/ecat-core-1.0.0.jar
 <dependency>
     <groupId>com.ecat</groupId>
     <artifactId>ecat-core</artifactId>
-    <version>1.0.0</version>
+    <version>以公仓最新发布版本为准</version>
     <scope>provided</scope>
 </dependency>
 ```
@@ -151,7 +151,7 @@ jar 是同一个，`--supervisor` 参数决定形态。守护形态下 superviso
 | Windows（Win2003 / Win7+） | NSSM 服务 | `deploy/win2003/nssm-install.bat` |
 | 临时后台 | 脚本 | `deploy/start-supervisor.sh` |
 
-core 的 JVM 选项放部署根 `core-java.opts`（每行一个完整选项），supervisor 读取后传给 core；文件缺失时 supervisor 拒绝启动（不静默裸起）。壳的参数要点（`AppExit 0 Exit`、`SuccessExitStatus=143 75` 等）见 [deploy/README.md §7](./deploy/README.md)。
+core 的 JVM 选项放部署根 `core-java.opts`（每行一个完整选项）：有文件 → supervisor 每轮读取并在日志打一行来源；没有 → core 以 JVM 默认参数启动（日志一行提醒）。经 `ECAT_CORE_JAVA_OPTS_FILE` 显式指定路径而文件不存在或不是普通文件 → supervisor 拒绝启动 core（解析失败按启动失败计数、三振退 0 等人工，不静默裸起）。来源行对带值的选项打码；例外：core 的 JVM 拒绝某个选项时，会把该选项原样回显到同一个日志——带口令的参数写错了会在这里露出，所以选项文件里不要放明文口令。壳的参数要点（`AppExit 0 Exit`、`SuccessExitStatus=143 75` 等）见 [deploy/README.md §7](./deploy/README.md)。
 
 ### 怎么升级 core 本体
 
@@ -169,8 +169,8 @@ core 的 JVM 选项放部署根 `core-java.opts`（每行一个完整选项）�
 - **supervisor 退出码**：0 = 有意停止（三振等人工 / core 请求停机），壳不重拉；1 = supervisor 自身故障，壳重拉；75 = 换代让位，壳强制重拉（新实现从新 jar 加载）；143 = SIGTERM 正常停。
 - **`ROLLBACK_BLOCKED`**：自动回退连安装件都翻不回去（指针落盘反复失败）时，supervisor 打出该日志行后退出码 0 等人工——绝不带着坏指针静默重启。
 - **`.corrupt-*` 留痕文件**：指针文件损坏时，引导层把原文件改名为 `<原文件名>.corrupt-<时间戳>` 后重写指针；该文件由运维按需清理，程序不删。
-- **指针文件位置**：默认 `<部署根>/.ecat-data/supervisor-pointer.properties`（记录当前 jar / 上一版 jar / 切换状态），可用 `-Decat.supervisor.pointer=<路径>` 指到别处。**不要手改**——手改需纯 ASCII（中文路径会被读成乱码按损坏处理）。
-- **可配项**（系统属性，默认即生产值，非法值启动即报错）：
+- **指针文件位置**：默认 `<部署根>/.ecat-data/supervisor-pointer.properties`（记录当前 jar / 上一版 jar / 切换状态），可用 `-Decat.supervisor.pointer=<路径>` 指到别处。**不要手改**——程序自写把非 ASCII 转义成 `\uXXXX`（往返无损，不受影响）；手工编辑遇非 ASCII 须写成 `\uXXXX` 转义（直接写 UTF-8 中文会被读成乱码按损坏处理）。
+- **可配项**（系统属性，默认即生产值，非法值启动即报错；均为 supervisor 侧、写在 supervisor 启动命令 `-jar` 之前，例外 `ecat.sidecar.hbIntervalMs` 属 core 侧、守护形态下写进 `core-java.opts`）：
 
 | 属性 | 默认 | 含义 |
 |------|------|------|
@@ -181,7 +181,7 @@ core 的 JVM 选项放部署根 `core-java.opts`（每行一个完整选项）�
 | `ecat.supervisor.maxRestarts` | 3 | 三振上限 |
 | `ecat.supervisor.stableUptimeMs` | 600000 | 稳定窗：运行满此时长失败数清零 |
 | `ecat.supervisor.rollbackRetryBackoffMs` | 1000,5000,15000 | 回退落盘失败的重试退避（恰 3 项） |
-| `ecat.sidecar.hbIntervalMs` | 10000 | core 心跳节拍 |
+| `ecat.sidecar.hbIntervalMs` | 10000 | core 心跳节拍（core 侧） |
 
 完整可配项与排障方法见 [deploy/README.md §7](./deploy/README.md)；守护机制、协议与边界的设计总览见 [Supervisor/README.md](./src/main/java/com/ecat/core/Supervisor/README.md)。
 

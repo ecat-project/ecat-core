@@ -97,7 +97,7 @@ cd ecat-core
 mvn clean package
 
 # Run
-java -jar target/ecat-core-1.0.0.jar
+java -jar target/ecat-core-<version>.jar
 ```
 
 ### Direct IDE debugging
@@ -126,7 +126,7 @@ Add ECAT Core dependency to your plugin project:
 <dependency>
     <groupId>com.ecat</groupId>
     <artifactId>ecat-core</artifactId>
-    <version>1.0.0</version>
+    <version>use the latest published release</version>
     <scope>provided</scope>
 </dependency>
 ```
@@ -154,7 +154,7 @@ The supervision logic is shell-agnostic; templates for the three shells live in 
 | Windows (Win2003 / Win7+) | NSSM service | `deploy/win2003/nssm-install.bat` |
 | Background run | script | `deploy/start-supervisor.sh` |
 
-Core JVM options go in `core-java.opts` in the deployment root (one full option per line); the supervisor passes them to the core and refuses to start when the file is missing. Shell flag details (`AppExit 0 Exit`, `SuccessExitStatus=143 75`, …) are in [deploy/README.md §7](./deploy/README.md).
+Core JVM options go in `core-java.opts` in the deployment root (one full option per line): with the file present, the supervisor reads it each round and logs one source line; without it, the core starts on JVM defaults (one WARN line). When a path is set explicitly via `ECAT_CORE_JAVA_OPTS_FILE` and the file is missing or not a regular file, the supervisor refuses to start the core (a failed resolution counts as a startup failure — three strikes then exit 0 to wait for a human, never a silent bare start). The source line masks valued options; exception: when the core JVM rejects an option it echoes that option verbatim into the same log — a mistyped option carrying a secret would surface there, so do not put plaintext secrets in the options file. Shell flag details (`AppExit 0 Exit`, `SuccessExitStatus=143 75`, …) are in [deploy/README.md §7](./deploy/README.md).
 
 ### Upgrading the core itself
 
@@ -172,8 +172,8 @@ Initiate from the admin console's group upgrade. Two preconditions: the core mus
 - **Supervisor exit codes**: 0 = intentional stop (three-strikes wait / core-requested shutdown), shell does not restart; 1 = supervisor fault, shell restarts; 75 = generational handover, shell force-restarts (new implementation loads from the new jar); 143 = clean SIGTERM stop.
 - **`ROLLBACK_BLOCKED`**: if rollback cannot even restore the installer jar (pointer writes keep failing), the supervisor logs this line and exits 0 to wait for a human — it never silently restarts on a bad pointer.
 - **`.corrupt-*` files**: when the pointer file is damaged, the bootstrap layer renames it to `<name>.corrupt-<timestamp>` before rewriting; operators clean these up as needed, the program never deletes them.
-- **Pointer file location**: `<deployment root>/.ecat-data/supervisor-pointer.properties` by default (current jar / previous jar / switch state); override with `-Decat.supervisor.pointer=<path>`. Do not hand-edit — edits must be pure ASCII (non-ASCII characters are read as mojibake and treated as corruption).
-- **Configurable properties** (system properties; defaults are production values, invalid values fail startup):
+- **Pointer file location**: `<deployment root>/.ecat-data/supervisor-pointer.properties` by default (current jar / previous jar / switch state); override with `-Decat.supervisor.pointer=<path>`. Do not hand-edit — program-written pointers escape non-ASCII as `\uXXXX` (lossless round-trip, unaffected); hand edits containing non-ASCII must use `\uXXXX` escapes (raw UTF-8 characters are read as mojibake and treated as corruption).
+- **Configurable properties** (system properties; defaults are production values, invalid values fail startup; supervisor-side — written before `-jar` on the supervisor launch command — except `ecat.sidecar.hbIntervalMs`, which is core-side and in supervised mode goes into `core-java.opts`):
 
 | Property | Default | Meaning |
 |------|------|------|
@@ -184,7 +184,7 @@ Initiate from the admin console's group upgrade. Two preconditions: the core mus
 | `ecat.supervisor.maxRestarts` | 3 | Three-strikes limit |
 | `ecat.supervisor.stableUptimeMs` | 600000 | Stable window: running this long resets the failure count |
 | `ecat.supervisor.rollbackRetryBackoffMs` | 1000,5000,15000 | Rollback retry backoff (exactly 3 entries) |
-| `ecat.sidecar.hbIntervalMs` | 10000 | Core heartbeat interval |
+| `ecat.sidecar.hbIntervalMs` | 10000 | Core heartbeat interval (core-side) |
 
 Full property list and troubleshooting: [deploy/README.md §7](./deploy/README.md); design overview of the mechanism and protocol: [Supervisor/README.md](./src/main/java/com/ecat/core/Supervisor/README.md).
 

@@ -507,6 +507,30 @@ public class SupervisorLoopTest {
         assertTrue(logs().contains("连续失败 4 次"));
     }
 
+    // ---- 场景：每轮规格源解析失败（与起不了进程同罪）----
+
+    @Test
+    public void specSourceFailuresTripThreeStrikesWithoutStartingCore() throws Exception {
+        // 规格解析失败走与启动失败同一套计数与三振（不静默用旧规格）：此前的循环分支零覆盖，
+        // 这里用自写规格源直接抛 ISE——真等退避被睡眠缝替换，全确定性
+        ScriptedLauncher launcher = new ScriptedLauncher();
+        SupervisorLoop theLoop = new SupervisorLoop(SupervisorConfig.defaults(),
+                () -> {
+                    throw new IllegalStateException(
+                            "core JVM 选项文件不存在: /deploy/core-java.opts（已由 ECAT_CORE_JAVA_OPTS_FILE 指定，须存在）");
+                },
+                launcher, clock::get, sleeps::add, null);
+        FutureTask<Integer> rc = runInBackground(theLoop);
+
+        assertEquals("三振退 0 等人工（退 1 会被壳无限重拉）", 0, rc.get(10, TimeUnit.SECONDS).intValue());
+        assertEquals("解析失败绝不真起 core", 0, launcher.runIds.size());
+        assertEquals("退避序列必须是退避表原值 1s/5s/15s",
+                Arrays.asList(1000L, 5000L, 15000L), sleeps);
+        assertTrue(logs().contains("本轮启动规格解析失败"));
+        assertTrue(logs().contains("连续失败 4 次"));
+        assertTrue(logs().contains("CORE_FAILED"));
+    }
+
     // ---- 假件与脚手架 ----
 
     /** 假启动器：按轮次供给脚本化进程，记录每次启动尝试的 runId；launchFailure 非 null 则启动必败。 */

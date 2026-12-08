@@ -45,7 +45,7 @@ Java 把文件路径转成字节用的编码由进程 locale 在 JVM 启动时�
 
 ```
 <部署根>/
-├── ecat-core-4.1.0.jar
+├── ecat-core-<版本>.jar
 ├── deploy/                  # 本目录（脚本随仓库分发）
 ├── logs/                    # 日志（LOG_DIR 默认，可覆盖）
 └── .ecat-data/              # core 运行数据（首次启动生成）
@@ -53,7 +53,7 @@ Java 把文件路径转成字节用的编码由进程 locale 在 JVM 启动时�
 
 ```bash
 ./deploy/start-edge-adm.sh                       # 前台参数全默认
-ECAT_JAR=/path/to/ecat-core-4.1.0.jar ./deploy/start-edge.sh   # jar 路径覆盖
+ECAT_JAR=/path/to/ecat-core-<版本>.jar ./deploy/start-edge.sh   # jar 路径覆盖
 JAVA_BIN=/opt/jre/bin/java LOG_DIR=/data/logs ./deploy/start-edge.sh
 ```
 
@@ -123,12 +123,15 @@ integrations:
 | 脚本后台 | `start-supervisor.sh` | `nohup setsid`；PID 文件记 supervisor；无人替 core 发信号，优雅停机全靠 supervisor 的 STOP |
 
 **core JVM 选项**：放部署根 `core-java.opts`（每行一个完整选项，`#` 注释），路径由环境变量
-`ECAT_CORE_JAVA_OPTS_FILE` 指定（缺省 = 部署根下的 `core-java.opts`）。示例文件 = Edge 配方；
-其他形态按 §1 矩阵改数值（Win2003 = Edge+ADM 768m 配方并补 `-DLOG_DIR`）。选项文件缺失时
-supervisor 拒绝启动 core：error 日志一行 + supervisor 自身退 1 → 壳按失败重拉（systemd
-`Restart=on-failure`；NSSM `AppExit Default Restart`）——5 分钟窗内反复失败由 systemd
-`StartLimitBurst=5`/`StartLimitIntervalSec=300` 收口为启动限流停机等人，不会无限循环。
-绝不静默裸起。supervisor 形态停机时间账（单一预算）：hook 入口取一个截止时刻，「有界等主循环
+`ECAT_CORE_JAVA_OPTS_FILE` 指定（缺省 = 部署根下的 `core-java.opts`，全空白视同未设置）。示例
+文件 = Edge 配方；其他形态按 §1 矩阵改数值（Win2003 = Edge+ADM 768m 配方并补 `-DLOG_DIR`）。
+部署根有可读普通文件 → supervisor 每轮逐行读取（UTF-8）并在 `RUN` 行之前打一行来源（选项值
+打码；例外：core 的 JVM 拒绝某个选项时会把该选项原样回显到同一日志，带口令的参数写错会在这里
+露出——选项文件里不要放明文口令）；部署根没有该文件 → core 以 JVM 默认参数启动，打一行 WARN 提醒（不算失败，生产部署
+请提供该文件）。显式指定了路径而路径字符串非法、文件不存在或不是普通文件（目录 / 断链）、或文件是 UTF-16
+编码 → 拒起：解析失败一律按启动失败计数，退避 1s/5s/15s 后第 4 次 `CORE_FAILED` 退 0 等人工
+——不存在「退 1 被壳重拉」（NSSM 对 0 不重拉；systemd `Restart=on-failure` 同样不拉、
+StartLimit 不消耗）。绝不静默裸起。supervisor 形态停机时间账（单一预算）：hook 入口取一个截止时刻，「有界等主循环
 收尾」与「等 core 退出」共用同一份 ≤110s——先等用掉多少、后等只剩多少，上界不翻倍；
 + kill 宽限 5s + 强杀等待 5s + 泵收尾 2s = 122s，加 JVM 退出余量 → `TimeoutStopSec=130`。
 部署前在目标机 `systemd-analyze verify deploy/ecat-core.service` 核一次——`StartLimit*` 位于
@@ -144,8 +147,8 @@ supervisor 收尾退出。等不到才强杀（丢日志换活性）。绝不用
 | 码 | 语义 | 壳行为 |
 |---|---|---|
 | 0 | 有意停止（三振等人工 / core 请求停机 / core 自判不可恢复） | systemd `Restart=on-failure` 不拉；NSSM 必须显式 `AppExit 0 Exit` 才不拉（默认对 0 同样重拉，「等人工」会失效）。原因看 core-api.log 的 `[supervisor]` 行 |
-| 1 | supervisor 自身故障（配置非法 / 启动规格解析失败 / 杀不动的 core 无法处置） | `Restart=on-failure` / NSSM `AppExit Default Restart` 重拉；反复失败由 systemd StartLimit 收口 |
-| 75 | 换代让位（收到切换宣告，本构建无 jar 指针、未实现切换：重拉的仍是同一 jar，切换请求被丢弃；升级链期间的过渡语义） | 强制重拉（`RestartForceExitStatus=75`），从新 jar 加载新实现 |
+| 1 | supervisor 自身故障（配置非法 / 杀不动的 core 无法处置） | `Restart=on-failure` / NSSM `AppExit Default Restart` 重拉；反复失败由 systemd StartLimit 收口 |
+| 75 | 换代让位（切换成功且新核要求的 supervisor ABI 高于本实现：本实现退 75 让壳强制重拉，引导层从新 jar 加载新实现） | 强制重拉（`RestartForceExitStatus=75`），从新 jar 加载新实现 |
 | 143 | SIGTERM 正常停（JVM 默认码） | 算正常停止 |
 
 **排障**：`[supervisor]` 事件行与 core 日志共写 `core-api.log`（脚本 / NSSM）或 journal
@@ -210,7 +213,7 @@ supervisor 的生产壳语义：部署根为 `mktemp -d` 临时目录（含 jar 
 为测试缩短值，生产 5s/130s）。前置：Linux + `systemd --user` 可用 + JDK 8。
 
 ```bash
-./deploy/selftest-supervisor-systemd.sh /path/to/ecat-core-4.1.0.jar
+./deploy/selftest-supervisor-systemd.sh /path/to/ecat-core-<版本>.jar
 ```
 
 | 场景 | 生产语义 |
@@ -236,6 +239,5 @@ killGrace=1s，退避表保持生产 1s/5s/15s 不缩——U5 的断言对象就
 本机未复现出 `SuccessExitStatus=143` 的收编路径（143 形态只在手动 kill 下出现，且那是
 CLD_KILLED，本就不经 SuccessExitStatus）。
 
-**没覆盖的**：NSSM / Windows Ctrl+C 双达形态；退出码 75 的换代重拉（P0 无切换实现，重拉的
-仍是同一 jar）；生产 130s 停机窗（测试缩为 40s + stopTimeoutMs=15s，长预算下的强杀兜底路径
+**没覆盖的**：NSSM / Windows Ctrl+C 双达形态；退出码 75 的换代重拉；生产 130s 停机窗（测试缩为 40s + stopTimeoutMs=15s，长预算下的强杀兜底路径
 只有 U6 的 HUNG 变体）；`StartLimit*` 启动限流。

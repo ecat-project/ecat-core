@@ -23,7 +23,7 @@ DEPLOY_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # ---- 可配置项（环境变量覆盖）----
 JAVA_BIN="${JAVA_BIN:-java}"                               # 默认取 PATH；可指向随包 JRE（如解包的 Zulu 8）
-ECAT_JAR="${ECAT_JAR:-${DEPLOY_ROOT}/ecat-core-4.0.0.jar}" # 部署根下的 fat jar（安装件 = supervisor 宿主 = core jar）
+ECAT_JAR="${ECAT_JAR:-${DEPLOY_ROOT}/ecat-core-4.1.1.jar}" # 部署根下的 fat jar（安装件 = supervisor 宿主 = core jar）
 LOG_DIR="${LOG_DIR:-${DEPLOY_ROOT}/logs}"                  # core-api.log 与 logback 落点
 PID_FILE="${PID_FILE:-${DEPLOY_ROOT}/ecat-core.pid}"
 export ECAT_CORE_JAVA_OPTS_FILE="${ECAT_CORE_JAVA_OPTS_FILE:-${DEPLOY_ROOT}/core-java.opts}"

@@ -8,8 +8,9 @@
 [Unit]
 Description=ECAT Core (supervisor)
 After=network-online.target
-# supervisor 自身的确定性配置错误（如选项文件缺失）每次退 1 被重拉：5 分钟内超过 5 次即判启动限流停机等人，
-# 不做每 5 秒一次的无限循环（systemd 默认限流窗 10s，配 RestartSec=5 永远触发不了）
+# supervisor 自身的确定性配置错误（系统属性非法）退 1 被重拉：5 分钟内超过 5 次即判启动限流停机等人，
+# 不做每 5 秒一次的无限循环（systemd 默认限流窗 10s，配 RestartSec=5 永远触发不了）。
+# core 启动规格解析失败不走此门：按启动失败计数、三振退 0 等人工（Restart=on-failure 对 0 不拉）
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

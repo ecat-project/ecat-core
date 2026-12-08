@@ -30,10 +30,10 @@ rem Zulu 8u242 win_i686 解包位置（zip 解包即用，无需安装器/注册
 set JAVA_EXE=C:\jre\bin\java.exe
 
 rem 部署根：默认取本脚本所在目录的上两级（deploy\win2003\ 之上），
-rem 即部署根布局 = ecat-core-4.1.0.jar + deploy\ + logs\ + .ecat-data\
+rem 即部署根布局 = ecat-core-<版本>.jar + deploy\ + logs\ + .ecat-data\
 for %%I in ("%~dp0..\..") do set DEPLOY_ROOT=%%~fI
 
-set ECAT_JAR=%DEPLOY_ROOT%\ecat-core-4.1.0.jar
+set ECAT_JAR=%DEPLOY_ROOT%\ecat-core-4.1.1.jar
 set LOG_DIR=%DEPLOY_ROOT%\logs
 
 rem ---- core JVM 配方：Edge+ADM 32 位（与 start-edge-adm.sh 同源，改动须两边同步）----
@@ -54,7 +54,7 @@ rem 启动行 = supervisor 薄壳（-Xmx16m -Xss256k）；core 及其 JVM 选项
 "%NSSM_EXE%" install %SERVICE_NAME% "%JAVA_EXE%" "-Xmx16m -Xss256k -Dfile.encoding=UTF-8 -jar %ECAT_JAR% --supervisor"
 if errorlevel 1 goto fail
 
-echo [1b/6] core JVM 选项文件路径（supervisor 按行读取，缺文件拒绝启动 core）...
+echo [1b/6] core JVM 选项文件路径（已显式指定路径，缺文件拒绝启动 core）...
 "%NSSM_EXE%" set %SERVICE_NAME% AppEnvironmentExtra ECAT_CORE_JAVA_OPTS_FILE=%DEPLOY_ROOT%\core-java.opts
 
 echo [2/6] 工作目录 = 部署根（.ecat-data 相对路径约束）...
