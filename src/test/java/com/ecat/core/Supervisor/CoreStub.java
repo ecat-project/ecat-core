@@ -28,8 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>{@code noise:<行/秒>}——额外往 stdout 打普通日志行（无 \u0001 前缀，验证透明转发），
  *       每 100 行往 stderr 打一行（stderr 直通路径）；</li>
  *   <li>{@code ignorestop}——忽略 STOP 与 EOF，进程只能被强杀结束（强杀路径的活体靶子）。</li>
- *   <li>{@code switch:<标记文件>:<targetJar>:<sha256>:<version>:<planId>:<requiredAbi>}——
- *       BOOT_OK 后写 SWITCH 行、宣告 SWITCH_CORE(22) 并以 22 退出（升级发起方）；若标记文件
+ *   <li>{@code switch:<标记文件>|<targetJar>|<sha256>|<version>|<planId>|<requiredAbi>}——
+ *       BOOT_OK 后写 SWITCH 行、宣告 SWITCH_CORE(22) 并以 22 退出（升级发起方；字段以 | 分隔，
+ *       缘由见 {@link #parseSwitchPayload}）；若标记文件
  *       已存在则当作「计划已作废」，按正常常驻运行——回退后旧核经 CONTEXT 得知上次切换失败
  *       不再重试，标记文件就是「作废」的可复现替身（计划队列是 core 侧真源，桩不模拟它）。</li>
  * </ul>
@@ -97,14 +98,8 @@ public final class CoreStub {
             } else if (arg.equals("ignorestop")) {
                 mode = "ignorestop";
             } else if (arg.startsWith("switch:")) {
-                String[] payload = arg.substring("switch:".length()).split(":", 6);
-                if (payload.length != 6) {
-                    System.err.println("[stub] switch 参数须为 switch:<标记>:<jar>:<sha>:<版本>:<计划>:<ABI>: " + arg);
-                    System.exit(2);
-                    return;
-                }
                 mode = "switch";
-                switchPayload = payload;
+                switchPayload = parseSwitchPayload(arg);
             } else {
                 System.err.println("[stub] 未知参数: " + arg);
                 System.exit(2);
@@ -179,8 +174,7 @@ public final class CoreStub {
         final int stubDeclareCode = declareCode;
         final long stubHookSleepMs = hookSleepMs;
 
-        writeProtocol("RUN runId=" + runId + " pid=" + currentPid() + " jar=" + stubJarPath
-                + " version=" + stubVersion);
+        writeProtocol(runLine(runId, currentPid(), stubJarPath, stubVersion));
 
         Thread hb = new Thread(() -> heartbeatLoop(stubHbMs, stubMode, stubModeArg), "stub-hb");
         hb.setDaemon(true);
@@ -211,8 +205,8 @@ public final class CoreStub {
 
         sleepUntilUptime(stubBootMs);
         if (!stubMode.equals("neverboot")) {
-            writeProtocol("BOOT_OK runId=" + runId + " jar=" + stubJarPath + " version=" + stubVersion
-                    + " bootMs=" + ManagementFactory.getRuntimeMXBean().getUptime());
+            writeProtocol(bootOkLine(runId, stubJarPath, stubVersion,
+                    ManagementFactory.getRuntimeMXBean().getUptime()));
         }
         if (stubSwitch != null) {
             // 计划裁决窗：给 stdin 线程一拍消化启动上下文——CONTEXT（计划作废）先到就不升级。
@@ -227,9 +221,8 @@ public final class CoreStub {
                 System.out.println("NOISE upgrade plan " + stubSwitch[4]
                         + " already invalidated (marker file present), staying resident");
             } else {
-                writeProtocol("SWITCH targetJar=" + stubSwitch[1] + " sha256=" + stubSwitch[2]
-                        + " version=" + stubSwitch[3] + " planId=" + stubSwitch[4]
-                        + " supervisorAbiRequired=" + stubSwitch[5]);
+                writeProtocol(switchLine(stubSwitch[1], stubSwitch[2], stubSwitch[3],
+                        stubSwitch[4], stubSwitch[5]));
                 System.out.println("NOISE switch declared, plan=" + stubSwitch[4]);
                 declareExit("SWITCH_CORE", 22, "stub");
                 System.exit(22);
@@ -249,6 +242,22 @@ public final class CoreStub {
             return;
         }
         parkForever();
+    }
+
+    /**
+     * 解析 switch 载荷 {@code switch:<标记文件>|<targetJar>|<sha256>|<version>|<planId>|<requiredAbi>}。
+     * 字段分隔用 {@code |}：Windows 文件名禁用字符，路径内容不可能含它（Linux 文件名合法允许
+     * {@code |}，本仓测试不创建此类路径）；原冒号分隔会被盘符冒号（{@code D:\…}）错位且切完仍
+     * 恰 6 段、长度校验拦不住，真 Windows 上静默坏字段。切分不设 limit 并严格校验 6 段：带 limit
+     * 会把多余字段静默并进末段，与被修掉的缺陷同形。字段数不符打印用法退 2（与 declare 等参数错误同款）。
+     */
+    static String[] parseSwitchPayload(String arg) {
+        String[] payload = arg.substring("switch:".length()).split("\\|");
+        if (payload.length != 6) {
+            System.err.println("[stub] switch 参数须为 switch:<标记>|<jar>|<sha>|<版本>|<计划>|<ABI>: " + arg);
+            System.exit(2);
+        }
+        return payload;
     }
 
     /** 心跳线程：每 hbMs 一条 HB（ts = 桩自己的墙钟，与 CoreSidecar 同源）；silence 模式到点收摊。 */
@@ -327,8 +336,35 @@ public final class CoreStub {
     /** 宣告 EXIT：CAS 首写胜出，后写者放弃（declare 模式已宣告时 STOP 路径不再覆盖）。 */
     private static void declareExit(String reason, int code, String message) {
         if (EXIT_DECLARED.compareAndSet(false, true)) {
-            writeProtocol("EXIT reason=" + reason + " code=" + code + " message=" + message);
+            writeProtocol(exitLine(reason, code, message));
         }
+    }
+
+    // ---- 协议行构帧（main 流程与 CoreStubEscapeParityTest 同调：对拍锁必须打在真实拼帧点上，
+    // 测试里另拼一份的话删掉 escape 也能全绿，到 Windows 才炸）----
+
+    /** RUN 行：core 启动身份（runId / pid / 自身 jar / 版本）。 */
+    static String runLine(String runId, long pid, String jarPath, String version) {
+        return "RUN runId=" + escape(runId) + " pid=" + pid + " jar=" + escape(jarPath)
+                + " version=" + escape(version);
+    }
+
+    /** BOOT_OK 行：启动序列走完（bootMs = 进程起到现在的毫秒）。 */
+    static String bootOkLine(String runId, String jarPath, String version, long bootMs) {
+        return "BOOT_OK runId=" + escape(runId) + " jar=" + escape(jarPath) + " version=" + escape(version)
+                + " bootMs=" + bootMs;
+    }
+
+    /** SWITCH 行：升级请求转发（targetJar / 摘要 / 版本 / 计划 / 要求 ABI）。 */
+    static String switchLine(String targetJar, String sha256, String version, String planId,
+            String requiredAbi) {
+        return "SWITCH targetJar=" + escape(targetJar) + " sha256=" + sha256 + " version=" + escape(version)
+                + " planId=" + escape(planId) + " supervisorAbiRequired=" + requiredAbi;
+    }
+
+    /** EXIT 行：退出宣告（reason 与 code 固定配对）。 */
+    static String exitLine(String reason, int code, String message) {
+        return "EXIT reason=" + escape(reason) + " code=" + code + " message=" + escape(message);
     }
 
     /** 路径同一性（存在即走 toRealPath 消符号链接，不存在按规范化路径比）。 */
@@ -338,6 +374,38 @@ public final class CoreStub {
         } catch (java.io.IOException e) {
             return new java.io.File(a).getAbsolutePath().equals(new java.io.File(b).getAbsolutePath());
         }
+    }
+
+    /**
+     * 协议值转义，与主代码 ProtocolCodec.escape 同表（{@code \\ \s \n \r \t}）：桩单类打瘦 jar
+     * 不得 import 主代码，两表一致由 CoreStubEscapeParityTest 对拍锁住。Windows 路径的反斜杠
+     * 不转义会被解码端按坏转义拒帧（或整段静默解错），RUN / BOOT_OK / SWITCH 全帧作废。
+     */
+    static String escape(String value) {
+        StringBuilder sb = new StringBuilder(value.length() + 8);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case ' ':
+                    sb.append("\\s");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
+                    sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     /** 协议行写法与 CoreSidecar 固定同款：锁 System.out、「换行+SOH+行+换行」UTF-8 字节整行写出并 flush。 */

@@ -32,6 +32,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.junit.Rule;
@@ -358,9 +359,11 @@ public class CoreLaunchSpecTest {
     @Test
     public void jarPathWithSpacesAndNonAsciiSurvivesResolution() throws Exception {
         // Windows 部署根形如 C:\Program Files\…：sun.java.command 按空白切分首段会被截断（阻断级缺陷），
-        // CodeSource 的 file: URL 必须经 URI 规范解码还原完整路径；非 ASCII 目录名同理
+        // CodeSource 的 file: URL 必须经 URI 规范解码还原完整路径；非 ASCII 目录名同理。
+        // URI 取法用 File.toURI()（规范百分号转义）：URI 构造器对盘符路径（不以 / 开头）抛
+        // 「Relative path in absolute URI」，Windows 上测试自身先炸、被测行为反而到不了
         File jarFile = new File(temp.getRoot(), "program files/北侠部署/ecat-core-4.1.0.jar");
-        URI encoded = new URI("file", null, jarFile.getAbsolutePath(), null); // 构造器做百分号转义
+        URI encoded = jarFile.toURI();
         assertTrue("前置：构造出的 URI 必须已把空格转义", encoded.getPath().contains("%20")
                 || encoded.toString().contains("%20"));
 
@@ -383,13 +386,18 @@ public class CoreLaunchSpecTest {
     @Test
     public void missingJavaExecutableFailsWithPath() {
         String realJavaHome = System.getProperty("java.home");
-        System.setProperty("java.home", "/nonexistent-java-home");
+        String absentHome = "/nonexistent-java-home";
+        System.setProperty("java.home", absentHome);
         try {
             CoreLaunchSpec.forCurrentJar(new HashMap<String, String>());
             fail("java 可执行文件缺失必须抛 IllegalStateException");
         } catch (IllegalStateException expected) {
+            // 期望值按平台推导（分隔符 + java/java.exe）：报错漏拼路径或拼错可执行名都必失败
+            boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+            String executable = absentHome + File.separator + "bin" + File.separator
+                    + (windows ? "java.exe" : "java");
             assertTrue("异常消息必须带可执行文件路径: " + expected.getMessage(),
-                    expected.getMessage().contains("/nonexistent-java-home/bin/java"));
+                    expected.getMessage().contains(executable));
         } finally {
             System.setProperty("java.home", realJavaHome);
         }

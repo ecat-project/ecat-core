@@ -234,7 +234,10 @@ public class SupervisorSwitchSubprocessIT {
                     "-Decat.supervisor.stopTimeoutMs=5000",
                     "-Decat.supervisor.killGraceMs=300",
                     "-Decat.supervisor.pollIntervalMs=250",
-                    "-Decat.supervisor.rollbackRetryBackoffMs=0,0,0"));
+                    "-Decat.supervisor.rollbackRetryBackoffMs=0,0,0",
+                    // 子 JVM 的 System.out 字符集随平台（Windows=GBK），stdout 重定向文件由测试按
+                    // UTF-8 读——写读两端必须同钉 UTF-8，中文日志行才不变成替换字符
+                    "-Dfile.encoding=UTF-8"));
             if (compressedBackoff) {
                 // 长度 3 = 三振上限：真实退避 1s/5s/15s 压到 100ms 档，三振全程亚秒
                 command.add("-Decat.supervisor.backoffMs=100,100,100");
@@ -279,8 +282,10 @@ public class SupervisorSwitchSubprocessIT {
 
     private String switchArg(String marker, String targetJar, String sha, String version,
             String planId, int requiredAbi) {
-        return "switch:" + marker + ":" + targetJar + ":" + sha + ":" + version + ":" + planId
-                + ":" + requiredAbi;
+        // 字段分隔用 |（Windows 文件名禁用字符，路径内容不可能含它；Linux 合法但本仓测试不创建
+        // 含 | 的路径）：冒号会被盘符冒号错位且长度校验拦不住
+        return "switch:" + marker + "|" + targetJar + "|" + sha + "|" + version + "|" + planId
+                + "|" + requiredAbi;
     }
 
     private String v1Args(Scene scene, String planId, String targetJar, String sha, int requiredAbi) {

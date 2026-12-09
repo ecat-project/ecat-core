@@ -269,7 +269,8 @@ public class CoreChannelTest {
 
     private List<String> capturedLogLines() {
         List<String> lines = new ArrayList<>();
-        for (String line : logText().split("\n", -1)) {
+        // \R 匹配任意行终止符：SupervisorLog 经 println 落平台换行（Windows \r\n），按固定 "\n" 切会留尾 \r
+        for (String line : logText().split("\\R", -1)) {
             if (!line.isEmpty()) {
                 lines.add(line);
             }

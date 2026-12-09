@@ -102,6 +102,51 @@ public class ProtocolCodecTest {
         assertEquals(SOH + "RUN runId=r pid=1 jar=a\\sb version=v", ProtocolCodec.encode(m));
     }
 
+    // ---- Windows 形态值：路径不经转义直拼线上帧是 Windows 部署根的头号杀手 ----
+
+    @Test
+    public void windowsShapedValuesRoundTripThroughEncode() {
+        // 样本取真实部署形态：部署根含中文、JRE 在带空格的 Program Files、「全段都是转义字母」
+        // 的路径（裸拼不报错而是被静默解错，最危险）、反斜杠结尾的值
+        String[] winValues = {
+                "D:\\SmsPackage\\智慧终端new\\ecat-workspace\\ecat-core\\target\\x.jar",
+                "C:\\Program Files\\Eclipse Adoptium\\jdk-8.0.452.9-hotspot\\jre\\bin\\java.exe",
+                "D:\\test\\new\\run\\space x\\y.jar",
+                "D:\\logs\\ecat-workspace\\",
+        };
+        for (String value : winValues) {
+            ParseResult<Message> r = ProtocolCodec.tryParse(
+                    ProtocolCodec.encode(new Message.Run("r-1", 1L, value, "4.1.0")));
+            assertEquals("MESSAGE: " + value, ParseResult.Kind.MESSAGE, r.getKind());
+            assertEquals("Windows 形态值必须无损往返: " + value, value, ((Message.Run) r.getValue()).getJar());
+        }
+        // 同批值走 SWITCH targetJar（升级链真正的路径承载字段）与 EXIT message（反斜杠结尾）
+        String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        ParseResult<Message> parsed = ProtocolCodec.tryParse(ProtocolCodec.encode(
+                new Message.Switch(winValues[1], sha, "4.2.0", "plan-1", 1)));
+        assertEquals(ParseResult.Kind.MESSAGE, parsed.getKind());
+        assertEquals(winValues[1], ((Message.Switch) parsed.getValue()).getTargetJar());
+        ParseResult<Message> exit = ProtocolCodec.tryParse(ProtocolCodec.encode(
+                new Message.Exit(ExitReason.SHUTDOWN_REQUESTED, 25, winValues[3])));
+        assertEquals(ParseResult.Kind.MESSAGE, exit.getKind());
+        assertEquals(winValues[3], ((Message.Exit) exit.getValue()).getMessage());
+    }
+
+    @Test
+    public void rawConcatenatedWindowsValuesAreRejectedOrMisdecoded() {
+        // 负向自检（让测试有牙）：同样的值不经转义裸拼进帧——要么被拒（BAD_ESCAPE / BAD_TOKEN），
+        // 要么解出不同的值；若两条路都走不通，说明转义把关形同虚设
+        assertMalformed(SOH + "RUN runId=r pid=1 jar=D:\\SmsPackage\\core.jar version=1",
+                MalformedKind.BAD_ESCAPE);
+        assertMalformed(SOH + "RUN runId=r pid=1 jar=D:\\test\\new\\run\\space x\\y.jar version=1",
+                MalformedKind.BAD_TOKEN);
+        // 值内每个 \x 恰好都是表内转义字母且不含空格：不报错而是被静默解错——显式断言解出的值已非原值
+        String sneaky = "D:\\test\\new\\run";
+        ParseResult<Message> r = ProtocolCodec.tryParse(SOH + "RUN runId=r pid=1 jar=" + sneaky + " version=1");
+        assertEquals("静默解错形态照样解析成功", ParseResult.Kind.MESSAGE, r.getKind());
+        assertFalse("解出的 jar 必须已不是原值", sneaky.equals(((Message.Run) r.getValue()).getJar()));
+    }
+
     @Test
     public void emptyMessageValueAllowed() {
         Message.Exit m = new Message.Exit(ExitReason.SHUTDOWN_REQUESTED, 25, "");

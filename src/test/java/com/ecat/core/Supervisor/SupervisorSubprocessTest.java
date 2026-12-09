@@ -156,7 +156,9 @@ public class SupervisorSubprocessTest {
         // stableUptimeMs 不设键 = 生产默认 10 分钟；D3 用注入时钟前移跨越
         config = SupervisorConfig.fromProperties(props);
         PrintStream base = new PrintStream(logCapture, true, StandardCharsets.UTF_8.name());
-        PrintStream counting = new PrintStream(base) {
+        // 计数包装必须显式 UTF-8：同一字节流上只应有一个编码器——base 已按 UTF-8 落字节，
+        // 包装层再用平台默认字符集（Windows=GBK）重编码会把中文写成 U+FFFD，读回必错
+        PrintStream counting = new PrintStream(base, false, StandardCharsets.UTF_8.name()) {
             @Override
             public void println(String line) {
                 if (line != null && line.startsWith("NOISE ")) {

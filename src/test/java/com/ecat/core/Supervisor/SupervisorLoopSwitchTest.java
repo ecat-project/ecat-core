@@ -32,7 +32,9 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import com.ecat.core.Supervisor.Protocol.ExitReason;
 import com.ecat.core.Supervisor.Protocol.Message;
+import com.ecat.core.Supervisor.Protocol.ProtocolCodec;
 
 /**
  * 切换与回退状态机 × SupervisorLoop（假进程、注入时钟、真指针文件，零 sleep 同步）：
@@ -568,11 +570,7 @@ public class SupervisorLoopSwitchTest {
 
             /** 正常 SWITCH 全链第 1 轮：写 SWITCH 行 + 宣告 22 + 退出。 */
             static Round declaringSwitch(Message.Switch request) {
-                String line = frame("SWITCH targetJar=" + request.getTargetJar()
-                        + " sha256=" + request.getSha256() + " version=" + request.getVersion()
-                        + " planId=" + request.getPlanId()
-                        + " supervisorAbiRequired=" + request.getSupervisorAbiRequired());
-                return new Round(line + exitLine("SWITCH_CORE", 22), true, 22);
+                return new Round(frame(ProtocolCodec.encode(request)) + exitLine("SWITCH_CORE", 22), true, 22);
             }
 
             /** 指定宣告的退出轮（ROLLBACK 23 等）。 */
@@ -584,8 +582,8 @@ public class SupervisorLoopSwitchTest {
              *  时钟只推进 2 拍（第 1 拍处理 BOOT_OK/验证），随后冻结——常驻轮的存活不靠
              *  虚拟钟流逝，靠「未退出」这个事实本身。 */
             static Round bootOkAndStay(String jar, String version) {
-                Round round = new Round(frame("BOOT_OK runId=%RUNID% jar=" + jar + " version=" + version
-                        + " bootMs=5"), false, 0);
+                Round round = new Round(frame(ProtocolCodec.encode(
+                        new Message.BootOk("%RUNID%", jar, version, 5L))), false, 0);
                 round.clockAdvances = 2;
                 return round;
             }
@@ -612,8 +610,8 @@ public class SupervisorLoopSwitchTest {
              *  先留足轮询拍数让 BOOT_OK 走完验证成功路径，随后宣告退出。 */
             static Round bootOkThenExitAfterPolls(String jar, String version, String reason,
                     int code, int minPolls) {
-                String protocol = frame("BOOT_OK runId=%RUNID% jar=" + jar + " version=" + version
-                        + " bootMs=5") + exitLine(reason, code);
+                String protocol = frame(ProtocolCodec.encode(
+                        new Message.BootOk("%RUNID%", jar, version, 5L))) + exitLine(reason, code);
                 Round round = new Round(protocol, true, code);
                 round.minPollsBeforeExit = minPolls;
                 return round;
@@ -625,11 +623,15 @@ public class SupervisorLoopSwitchTest {
             }
 
             private static String exitLine(String reason, int code) {
-                return frame("EXIT reason=" + reason + " code=" + code + " message=stub");
+                return frame(ProtocolCodec.encode(
+                        new Message.Exit(ExitReason.valueOf(reason), code, "stub")));
             }
 
-            private static String frame(String line) {
-                return "\n\u0001" + line + "\n";
+            /** 协议流帧：生产编码器出线格式（SOH 行首、值内 \ 空格等按表转义，Windows 路径原样可解），
+             *  补首尾换行保证行首（与真核 / 桩的写法同款）。%RUNID% 占位符经编码不变（% 不在转义表），
+             *  仍由 FakeCoreProcess 在 start 时替换。 */
+            private static String frame(String encodedLine) {
+                return "\n" + encodedLine + "\n";
             }
         }
     }

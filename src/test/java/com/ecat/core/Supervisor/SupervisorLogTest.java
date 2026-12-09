@@ -95,7 +95,8 @@ public class SupervisorLogTest {
 
     private List<String> capturedLines() {
         List<String> lines = new ArrayList<>();
-        for (String line : new String(capture.toByteArray(), StandardCharsets.UTF_8).split("\n", -1)) {
+        // \R 匹配任意行终止符：SupervisorLog 经 println 落平台换行（Windows \r\n），按固定 "\n" 切会留尾 \r
+        for (String line : new String(capture.toByteArray(), StandardCharsets.UTF_8).split("\\R", -1)) {
             if (!line.isEmpty()) {
                 lines.add(line);
             }
