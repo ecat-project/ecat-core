@@ -39,6 +39,9 @@ public class EcatLauncherIsolationTest {
     public void supervisorModeLoadsNoLoggingFrameworkAndNoCoreClasses() throws Exception {
         forkedProcess = new ProcessBuilder(
                 javaExecutable(), "-verbose:class",
+                // 子 JVM 的 stdout 字符集随平台默认（中文 Windows=GBK），本测试按 UTF-8 解码，
+                // 写读两端不一致时中文断言全成 U+FFFD；命令行参数优先于环境变量，显式钉住 UTF-8
+                "-Dfile.encoding=UTF-8",
                 "-Decat.supervisor.haltAt=INIT",
                 "-cp", System.getProperty("java.class.path"),
                 "com.ecat.core.EcatLauncher", "--supervisor")
