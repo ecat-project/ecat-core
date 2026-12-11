@@ -58,11 +58,15 @@ import com.ecat.core.Supervisor.Protocol.ExitReason;
  * （通道状态、启动器调用数、退避序列、进程死亡）；「停令先于下一轮拉起」的先后靠闩锁定序
  * （D3 第二次退避入口）；稳定窗靠注入时钟在「退出被检测的那一刻」
  * 前移（waitFor 包装器在返回 true 前跳钟，决策读到的 uptime 必然已跨窗，与看门狗零竞态）。
- * 时间敏感性靠阈值设计消化：boot=50/200 让 BOOT_OK 先于 1s 轮询栅格被泵捕获；
- * crash:300 崩在首个栅格之前（BOOT_OK 之前），crash:1500/2000 崩在第一、二栅格之间
- * （loop 先处理 BOOT_OK 再见到退出）。
+ * 时间敏感性靠阈值设计消化。轮询栅格 = pollIntervalMs=250ms；桩的 crash:&lt;ms&gt; 是桩内时钟，
+ * 墙钟还要加上 JVM 启动，且 halt 后 JVM 收尾（实测约 310ms）才真正退出——有效退出
+ * ≈ 启动 + crash 点 + 收尾；基础阈值在 CPU 争抢下会被泵饿滞击穿，进程活着就被判
+ * HUNG/启动超时强杀。受影响的六个用例按自身前提经 {@link #configWith} 选择性覆盖
+ * （依据见各用例注释）：D1/D2/D3 自退组与 D5 STOP 组两项全抬；D6 宣告后停机抬两项、
+ * stopTimeout 不动；D9 只抬 hbStale 至用例等待预算之上让启动超时结构上先到；
+ * D8 心跳停滞依赖 HUNG 触发，保持基础阈值不动。
  *
- * <p>配置用极小阈值（hbStale=400 / bootOk=800 / stop=1500 / killGrace=300 / 退避 50,80,120 /
+ * <p>基础配置用极小阈值（hbStale=400 / bootOk=800 / stop=1500 / killGrace=300 / 退避 50,80,120 /
  * 三振 3），stableUptimeMs 保持生产默认 10 分钟——稳定窗跨跃证明「注入时钟前移即跨」，
  * 不依赖缩短阈值；fromProperties 走生产配置解析路径。
  */
@@ -145,16 +149,7 @@ public class SupervisorSubprocessTest {
 
     @Before
     public void setUp() throws UnsupportedEncodingException {
-        Properties props = new Properties();
-        props.setProperty("hbStaleMs", "400");
-        props.setProperty("bootOkTimeoutMs", "800");
-        props.setProperty("stopTimeoutMs", "1500");
-        props.setProperty("killGraceMs", "300");
-        props.setProperty("backoffMs", "50,80,120");
-        props.setProperty("maxRestarts", "3");
-        props.setProperty("pollIntervalMs", "250");
-        // stableUptimeMs 不设键 = 生产默认 10 分钟；D3 用注入时钟前移跨越
-        config = SupervisorConfig.fromProperties(props);
+        config = SupervisorConfig.fromProperties(baseProps());
         PrintStream base = new PrintStream(logCapture, true, StandardCharsets.UTF_8.name());
         // 计数包装必须显式 UTF-8：同一字节流上只应有一个编码器——base 已按 UTF-8 落字节，
         // 包装层再用平台默认字符集（Windows=GBK）重编码会把中文写成 U+FFFD，读回必错
@@ -190,12 +185,47 @@ public class SupervisorSubprocessTest {
         SupervisorLog.setOutput(null);
     }
 
+    /** 全类共用的基础阈值（极小值缩短真进程轮次）。stableUptimeMs 不设键 = 生产默认 10 分钟。 */
+    private Properties baseProps() {
+        Properties props = new Properties();
+        props.setProperty("hbStaleMs", "400");
+        props.setProperty("bootOkTimeoutMs", "800");
+        props.setProperty("stopTimeoutMs", "1500");
+        props.setProperty("killGraceMs", "300");
+        props.setProperty("backoffMs", "50,80,120");
+        props.setProperty("maxRestarts", "3");
+        props.setProperty("pollIntervalMs", "250");
+        return props;
+    }
+
+    /**
+     * 按用例覆盖心跳/启动两项超时（其余沿用基础阈值）。为什么必须覆盖：桩 {@code crash:<ms>}
+     * 到点 Runtime.halt 后 JVM 还要约 310ms 才真正退出，有效退出 ≈ 启动 + crash 点 + 收尾；
+     * 慢机器或 CPU 争抢下启动本身就能超过基础阈值，心跳按泵接收时刻记账、泵被饿滞进一步放大
+     * 陈旧窗——进程活着就被判 HUNG/启动超时强杀，断言转红。各用例覆盖不得破坏自身触发前提：
+     * D1/D2/D3 两项全抬（靠连续自崩驱动退避梯/CORE_FAILED，不依赖超时判定）；
+     * D5 两项全抬（STOP 停机路径不依赖这些阈值，抬是防 HUNG 连杀直达 CORE_FAILED 卡死等待）；
+     * D6 抬两项、stopTimeout 不动（宣告判定窗 1500ms 必须继续远小于 hbStale）；
+     * D9 只抬 hbStale 到用例等待预算之上（单轮循环里 HUNG 判定先于启动超时判定，抬到预算之上
+     * 心跳陈旧才不可能在用例时长内到点，启动超时结构上先到；bootOk 保持 800，触发点与
+     * 用例时长不变）。D8 依赖 HUNG 触发，不在覆盖之列。
+     */
+    private SupervisorConfig configWith(long hbStaleMs, long bootOkTimeoutMs) {
+        Properties props = baseProps();
+        props.setProperty("hbStaleMs", String.valueOf(hbStaleMs));
+        props.setProperty("bootOkTimeoutMs", String.valueOf(bootOkTimeoutMs));
+        return SupervisorConfig.fromProperties(props);
+    }
+
     // ---- D1：BOOT_OK 之后崩溃 → 退避首档重起 ----
 
     @Test
     public void d1_crashAfterBootOkRestartsWithNewRunIdAndNoKill() throws Exception {
+        // crash:1500 的有效退出 ≈ 启动 + 1500 + 收尾约 310ms；boot=200 的 BOOT_OK 与其后心跳
+        // 都在此之前被 250ms 栅格处理（进入 RUNNING 后才见到退出），秒级阈值保证慢机器上
+        // 不会抢先判 HUNG/启动超时
+        config = configWith(3000, 5000);
         StubLauncher launcher = new StubLauncher(
-                // crash:1500 让 loop 在 1s 栅格上先处理到 BOOT_OK（进入 RUNNING），再在下一栅格看到崩溃
                 new RoundPlan("hb=100", "boot=200", "crash:1500"),
                 RoundPlan.normal());
         SupervisorLoop theLoop = newLoop(launcher);
@@ -207,10 +237,13 @@ public class SupervisorSubprocessTest {
         assertEquals(2, launcher.runIds.size());
         assertNotEquals("重起必须换新 runId", launcher.runIds.get(0), launcher.runIds.get(1));
         assertEquals("UNCLASSIFIED 崩溃退避必须落首档", Collections.singletonList(50L), sleeps);
-        assertTrue("崩溃是 core 自退，绝不能走强杀", launcher.processes.get(0).killCalls.isEmpty());
+        assertEquals("崩溃是 core 自退，绝不能走强杀，killCalls=" + launcher.processes.get(0).killCalls
+                + "，supervisor 日志:\n" + logs(),
+                0, launcher.processes.get(0).killCalls.size());
         // 协议事件钉产出物：泵解出了 BOOT_OK 与 RUN（带真实 pid），loop 进入过 RUNNING，
         // 决策行按「无宣告 + 实际码 137（halt）」归类
-        await().atMost(5, TimeUnit.SECONDS).until(() ->
+        // 等待上限只影响失败路径，成功路径仍在「进入 RUNNING」日志行被写出那一刻结束
+        await().atMost(15, TimeUnit.SECONDS).until(() ->
                 logs().contains("core BOOT_OK（runId=" + launcher.runIds.get(0) + "），进入 RUNNING"));
         assertTrue(logs().contains("RUN runId=" + launcher.runIds.get(0) + " pid="));
         // 失败数打印于 act() 更新之前，故为动作前的 0；退避=决策的 delayMs
@@ -222,6 +255,10 @@ public class SupervisorSubprocessTest {
 
     @Test
     public void d2_consecutiveCrashesTripCoreFailedAfterFullBackoffLadder() throws Exception {
+        // crash:300 的有效退出 ≈ 启动 + 300 + 收尾约 310ms：秒级阈值保证每轮判定拍只见
+        // 「未退出但未超时」，退出按 PROCESS_EXIT 记账走满退避梯；基础阈值在慢机器上会在
+        // 退出前判 HUNG/启动超时强杀（自退路径被误杀，断言转红）
+        config = configWith(3000, 5000);
         StubLauncher launcher = new StubLauncher(
                 new RoundPlan("hb=100", "boot=3000", "crash:300"),
                 new RoundPlan("hb=100", "boot=3000", "crash:300"),
@@ -241,7 +278,8 @@ public class SupervisorSubprocessTest {
         assertTrue(logs.contains("连续失败 4 次"));
         assertTrue("每轮都在 BOOT_OK 之前崩，不得有任何一轮进入 RUNNING", !logs.contains("进入 RUNNING"));
         for (RecordingCoreProcess process : launcher.processes) {
-            assertTrue("自退路径不走强杀: killCalls=" + process.killCalls, process.killCalls.isEmpty());
+            assertTrue("自退路径不走强杀: killCalls=" + process.killCalls + "，supervisor 日志:\n" + logs,
+                    process.killCalls.isEmpty());
         }
     }
 
@@ -249,6 +287,11 @@ public class SupervisorSubprocessTest {
 
     @Test
     public void d3_stableUptimeAcrossWindowResetsBackoffToFirstTier() throws Exception {
+        // 两轮 crash（300/2000）都是自退，有效退出 ≈ 启动 + crash + 收尾约 310ms。抢先强杀
+        // 取决于 halt 后收尾窗与泵/判定栅格饿滞的叠加，与崩溃点无关；两项按加压实测标定到
+        // 8000/10000，保证稳定轮的退出先于任何超时判定被看到。稳定清零由注入时钟跳变保证，
+        // 与真实运行时长无关，放宽不改变被测行为
+        config = configWith(8000, 10000);
         StubLauncher launcher = new StubLauncher(
                 new RoundPlan("hb=100", "boot=3000", "crash:300"),
                 // 第二轮 BOOT_OK 后跑 2s 再崩；退出被检测那一刻把注入时钟前移跨过稳定窗（生产默认 10 分钟）
@@ -262,10 +305,13 @@ public class SupervisorSubprocessTest {
         await().atMost(15, TimeUnit.SECONDS).until(() -> sleeps.size() == 2);
         finishLoop(theLoop, rc);
 
-        assertEquals("退避回到首档 = 稳定窗清零生效（未清零应是 80）",
+        assertEquals("退避回到首档 = 稳定窗清零生效（未清零应是 80；若出现 80，多半是稳定轮被"
+                        + "抢先强杀计了失败，看 killCalls 与日志），实际退避=" + sleeps + "，supervisor 日志:\n"
+                        + logs(),
                 Arrays.asList(50L, 50L), sleeps);
         assertEquals(2, launcher.runIds.size());
-        assertTrue("稳定轮是自退崩溃，不走强杀", launcher.processes.get(1).killCalls.isEmpty());
+        assertTrue("稳定轮是自退崩溃，不走强杀: killCalls=" + launcher.processes.get(1).killCalls
+                + "，supervisor 日志:\n" + logs(), launcher.processes.get(1).killCalls.isEmpty());
         assertEquals("两轮都按首档退避重起", 2, countOccurrences(logs(), "退避=50ms"));
         assertTrue("稳定轮必须真的 BOOT_OK 过", logs().contains(
                 "core BOOT_OK（runId=" + launcher.runIds.get(1) + "）"));
@@ -299,18 +345,28 @@ public class SupervisorSubprocessTest {
 
     @Test
     public void d5_stopViaRealShutdownHookStopsCoreWith25AndNeverRestarts() throws Exception {
+        // 抬心跳/启动两项：基础 400ms 档在 CPU 争抢下被泵饿滞击穿，本轮尚未 BOOT_OK 就被 HUNG
+        // 连杀直达 CORE_FAILED（加压诊断日志实证），loop 停机后 bootOkRunId 永远等不到；两项
+        // 按加压实测标定到 6000/10000，保证 markStopping 前 BOOT_OK 稳定先于任何超时判定被看到。
+        // STOP 路径（markStopping 中断 waitFor）不依赖这些阈值，行为不变
+        config = configWith(6000, 10000);
         StubLauncher launcher = new StubLauncher(RoundPlan.normal());
         SupervisorLoop theLoop = newLoop(launcher);
         FutureTask<Integer> rc = startLoop(theLoop);
 
-        await().atMost(5, TimeUnit.SECONDS).until(() ->
+        // 慢机器/加压下桩 JVM 启动可达数秒，5s 预算实测超时；等待上限只影响失败路径，
+        // 成功路径仍在 BOOT_OK 事件处结束，放宽预算不改变任何被测行为
+        await().atMost(15, TimeUnit.SECONDS).until(() ->
                 theLoop.currentChannel() != null && theLoop.currentChannel().bootOkRunId() != null);
         theLoop.markStopping();
         assertEquals("markStopping 后 loop 退出 143", 143, rc.get(10, TimeUnit.SECONDS).intValue());
 
         new SupervisorShutdownHook(theLoop, config).run();
 
-        assertEquals("STOP 优先：启动器只被调 1 次，绝不重起", 1, launcher.runIds.size());
+        assertEquals("STOP 优先：启动器只被调 1 次，绝不重起（runId 超一个 = markStopping 前已被"
+                        + "判死重起，看 killCalls 与日志），实际 runIds=" + launcher.runIds.size()
+                        + "，supervisor 日志:\n" + logs(),
+                1, launcher.runIds.size());
         assertTrue(sleeps.isEmpty());
         CoreChannel channel = theLoop.currentChannel();
         assertEquals(ExitReason.SHUTDOWN_REQUESTED, channel.declaredExit().getReason());
@@ -323,7 +379,11 @@ public class SupervisorSubprocessTest {
 
     @Test
     public void d6_declaredExitWithStuckHookIsForceKilledThenRestartsImmediately() throws Exception {
-        // poll=250 与 supervisor 侧 pollIntervalMs 同源：declare 模式的 BOOT_OK 可见窗按它推导
+        // poll=250 与 supervisor 侧 pollIntervalMs 同源：declare 模式的 BOOT_OK 可见窗按它推导。
+        // 抬心跳/启动两项（stopTimeout 1500 不动）：宣告后停机路径的判定窗（declare+1500ms）
+        // 必须远小于 hbStale——基础 400ms 档在加压下被泵饿滞放大，HUNG 在宣告路径之前抢先
+        // 判死计退避（实测退避 [50] 红）；放宽后 staleness 到不了 3000 就先走宣告路径
+        config = configWith(3000, 5000);
         StubLauncher launcher = new StubLauncher(
                 new RoundPlan("hb=100", "boot=200", "poll=250", "declare:RESTART_REQUESTED:21:10000"),
                 RoundPlan.normal());
@@ -414,6 +474,12 @@ public class SupervisorSubprocessTest {
 
     @Test
     public void d9_neverBootTriggersBootTimeoutKillWithBackoff() throws Exception {
+        // neverboot 轮心跳照发：单轮循环里 HUNG 判定先于启动超时判定，心跳失联阈值只要可能在
+        // 用例时长内到点就会抢先判死（实测日志「判 HUNG 强杀」、决策 cause=HUNG，用例前提被
+        // 破坏）。hbStale 抬到本用例等待预算（15s）之上——取 60000（= 生产默认值，该键仅校验
+        // 非负无上限，读取方只有单轮循环自身）——心跳陈旧在用例时长内不可能到点，启动超时
+        // 才是结构上先到；bootOk 保持 800 不动，触发点与不加压时长不变
+        config = configWith(60000, 800);
         StubLauncher launcher = new StubLauncher(
                 new RoundPlan("hb=100", "boot=100", "neverboot"),
                 RoundPlan.normal());
@@ -427,8 +493,10 @@ public class SupervisorSubprocessTest {
                 launcher.processes.get(0).killCalls);
         assertEquals("BOOT_TIMEOUT 计失败，退避首档", Collections.singletonList(50L), sleeps);
         String logs = logs();
-        assertTrue(logs.contains("未收到 BOOT_OK"));
-        assertTrue(logs.contains("决策 cause=BOOT_TIMEOUT"));
+        assertTrue("强杀须由 BOOT_TIMEOUT 判出（若缺此行，多半是 HUNG 抢先判死，见日志）: supervisor 日志:\n"
+                + logs, logs.contains("未收到 BOOT_OK"));
+        assertTrue("决策须为 BOOT_TIMEOUT: supervisor 日志:\n" + logs,
+                logs.contains("决策 cause=BOOT_TIMEOUT"));
         assertTrue("neverboot 轮不得有 BOOT_OK 事件", !logs.contains(
                 "core BOOT_OK（runId=" + launcher.runIds.get(0) + "）"));
     }
