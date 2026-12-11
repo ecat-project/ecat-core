@@ -61,7 +61,12 @@ public final class SupervisorLog {
 
     /**
      * core 的普通输出行原样转发（泵线程调用）：一字不改、不加前缀——core 的日志目的地
-     * 在受护前后必须一字不变（透明转发是协议能混在 stdout 里的前提）。
+     * 在受护前后必须一字不变（透明转发是协议能混在 stdout 里的前提）。「一字不改」的成立
+     * 条件：字符序列逐字符不变（readLine 归一换行，按行内容成立），字节层面由进程入口的
+     * 编码契约兜住——服务形态（重定向 / 管道）下 stdout 已被
+     * {@link com.ecat.core.SupervisorBootstrap#pinRedirectedStdStreamsToUtf8} 钉成 UTF-8，
+     * core 侧日志恒 UTF-8（logback 控制台 appender 未设 charset，靠部署配方
+     * -Dfile.encoding=UTF-8 成立），转发行与 core 输出行内容一致；交互控制台按控制台编码显示。
      */
     static void forward(String line) {
         PrintStream out = out();

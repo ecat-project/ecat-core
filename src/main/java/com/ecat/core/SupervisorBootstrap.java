@@ -1,6 +1,8 @@
 package com.ecat.core;
 
 import java.io.File;
+import java.io.PrintStream;
+import java.io.UnsupportedEncodingException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.MalformedURLException;
@@ -42,6 +44,7 @@ public final class SupervisorBootstrap {
 
     /** 从自身代码源（P0 = 安装件 jar；测试环境为 classes 目录）加载实现并返回其退出码。 */
     public static int bootstrap(String[] coreArgs) {
+        pinRedirectedStdStreamsToUtf8();
         try {
             URI selfLocation = SupervisorBootstrap.class.getProtectionDomain()
                     .getCodeSource().getLocation().toURI();
@@ -187,6 +190,36 @@ public final class SupervisorBootstrap {
                     + storeFailure);
         }
         return current;
+    }
+
+    /**
+     * stdout 与 stderr 被重定向 / 接管道时（服务形态）按 UTF-8 钉住编码：JDK 8 下不连控制台
+     * 的 System.out / System.err 编码取平台默认字符集（中文 Windows = GBK），而 core 一侧
+     * 日志恒 UTF-8（logback 控制台 appender 未设 charset，靠部署配方 -Dfile.encoding=UTF-8
+     * 成立）、经转发透明传送必须一字不改（readLine 归一换行，「一字不改」按行内容成立）——
+     * GBK 转码会把装不下的字符变成 ?。supervisor 自己的中文诊断（引导层加载 / 指针失败等）
+     * 走 stderr，部署脚本把 stderr 合入 stdout 后两者同窗，必须同钉。边界：core 继承的
+     * stderr 是 core 自己写出的字节，经 supervisor 原样透传，不在本契约内。判据
+     * System.console() == null ⇔ stdin 或 stdout 任一不是交互终端：stdout 是终端而 stdin
+     * 不是时也会钉 UTF-8，936 控制台会显示乱码（仅显示层，文件面正确）；JDK 22 起
+     * System.console() 恒非 null，届时本钉失效（生产为 8u，不受影响）。链在现有流之上而
+     * 不重开 fd1/fd2：进程内调用（测试）与 surefire 的协议通道共用这条流，裸写会被判
+     * Corrupted STDOUT 且绕开入口之前已装上的包装层；PrintStream 对 byte[] 写原样透传
+     * 不再编码，字节面行为不变。挂在单参 bootstrap（进程入口，先于一切 supervisor 输出）
+     * 而不是 SupervisorLog.out()：后者实时读 System.out 正是为了跟随运行期重定向（surefire /
+     * 壳的包装），在入口换流两种形态都生效。双参重载不挂：那是文档化的测试缝，进程内
+     * 测试自带捕获流并自管编码，契约属于进程形态。UTF-8 是 JVM 规范保证存在的字符集，
+     * catch 分支只是把构造器的受检异常显式化成故障，不是可恢复分支。
+     */
+    static void pinRedirectedStdStreamsToUtf8() {
+        if (System.console() == null) {
+            try {
+                System.setOut(new PrintStream(System.out, true, "UTF-8"));
+                System.setErr(new PrintStream(System.err, true, "UTF-8"));
+            } catch (UnsupportedEncodingException unsupported) {
+                throw new IllegalStateException("JVM 缺少规范保证存在的 UTF-8 字符集", unsupported);
+            }
+        }
     }
 
     /**

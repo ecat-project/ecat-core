@@ -92,6 +92,8 @@ integrations:
 | *（诊断 DEBUG）* | 默认不落盘；临时排障 `-Decat.log.level=debug` 进 app.log，用完即关 | — |
 | `core-api.log` | **启动脚本重定向的 stdout/stderr**：承接 logback 初始化前的启动输出、System.out 与 OOM 栈（其余通道看不到的兜底；追加模式，无自动轮转，必要时人工清） | — |
 
+日志文件恒为 UTF-8：supervisor 入口在 stdout/stderr 被重定向时按 UTF-8 钉住（中文 Windows 服务形态下不再被转码成 GBK）。Windows 命令行查看：PowerShell 用 `Get-Content -Encoding UTF8`，`cmd` 的 `type` 前先 `chcp 65001`；PowerShell 5.1 的管道/重定向（`2>&1 | Tee-Object`、`| Out-File`、`>`）按 `[Console]::OutputEncoding`（936）解码原生命令输出，须先 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`（或 `chcp 65001`）再起 java；直接在控制台前台运行（不经重定向）则按控制台代码页显示，属预期。
+
 > 历史注记：原 `lifecycle.log` / `comm-health.log` 两通道随执行引擎退役（2026-08-28）删除，
 > 断连可见性由各传输 SDK 的断连状态转移行承载；部署机上的旧文件可人工清理。
 

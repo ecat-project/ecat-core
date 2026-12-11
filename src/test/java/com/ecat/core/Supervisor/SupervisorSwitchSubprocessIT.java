@@ -234,10 +234,9 @@ public class SupervisorSwitchSubprocessIT {
                     "-Decat.supervisor.stopTimeoutMs=5000",
                     "-Decat.supervisor.killGraceMs=300",
                     "-Decat.supervisor.pollIntervalMs=250",
-                    "-Decat.supervisor.rollbackRetryBackoffMs=0,0,0",
-                    // 子 JVM 的 System.out 字符集随平台（Windows=GBK），stdout 重定向文件由测试按
-                    // UTF-8 读——写读两端必须同钉 UTF-8，中文日志行才不变成替换字符
-                    "-Dfile.encoding=UTF-8"));
+                    // logs() 按 UTF-8 读中文断言，依赖进程入口的输出编码契约
+                    // （SupervisorBootstrap.pinRedirectedStdStreamsToUtf8）：不要再加 -Dfile.encoding=UTF-8 钉
+                    "-Decat.supervisor.rollbackRetryBackoffMs=0,0,0"));
             if (compressedBackoff) {
                 // 长度 3 = 三振上限：真实退避 1s/5s/15s 压到 100ms 档，三振全程亚秒
                 command.add("-Decat.supervisor.backoffMs=100,100,100");

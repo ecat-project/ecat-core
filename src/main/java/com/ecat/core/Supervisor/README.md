@@ -15,7 +15,7 @@ ecat-core 自带守护进程，支撑三件事：①系统组件升级 ②core �
 
 **1.2 通信走管道，不落盘。** 需要活过进程的东西只有一样：「当前该起哪个 jar」（P2）。心跳、boot-ok、退出原因、停机指令都是「说完就没」的信号，没有理由写闪存（周期性 fsync 心跳对工业闪存是写放大）。supervisor 与 core 之间现成就有管道——`ProcessBuilder` 起子进程时给的 stdin / stdout / stderr。
 
-**1.3 stdout 不能挪用，只能透明转发。** core 的 logback 有控制台 appender 写 `System.out`，`ShutdownLog` 直写 stdout，启动打印、集成和第三方库也往 stdout / stderr 写，这些目的地一个都不能变。所以协议行混在 stdout 里，靠「换行 + 行首控制字符 `\u0001`」区分，其余行原样转发。
+**1.3 stdout 不能挪用，只能透明转发。** core 的 logback 有控制台 appender 写 `System.out`，`ShutdownLog` 直写 stdout，启动打印、集成和第三方库也往 stdout / stderr 写，这些目的地一个都不能变。所以协议行混在 stdout 里，靠「换行 + 行首控制字符 `\u0001`」区分，其余行原样转发。字符集契约：服务形态（stdout/stderr 被重定向或接管道；判据 `System.console()==null` ⇔ stdin 或 stdout 任一非交互终端）下 supervisor 入口把两条流按 UTF-8 钉住（`SupervisorBootstrap.pinRedirectedStdStreamsToUtf8`，挂在单参 bootstrap 生产入口），事件行与转发行落点恒为 UTF-8；「与 core 侧一致」以行内容为准（readLine 归一换行），core 侧 UTF-8 依赖部署配方 `-Dfile.encoding=UTF-8`（logback 控制台 appender 未设 charset）。core 继承的 stderr 是 core 自己写出的字节，原样透传，不在本契约内。控制台前台运行保持控制台编码显示；stdout 是终端而 stdin 不是的少数形态也按 UTF-8，936 控制台仅显示乱码（JDK 22 起 `System.console()` 恒非 null，届时该钉失效）。
 
 **1.4 退出靠宣告，不靠退出码。** 退出码只有 8 位，且 JVM 只在 `System.exit(n)` 时能控制它——SIGTERM 触发的停机固定退 143，hook 里改不了。core 退出前先在管道里宣告 `EXIT reason=… code=… message=…`，首写胜出；进程实际退出码只进日志。
 

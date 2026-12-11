@@ -10,12 +10,15 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 
 import org.junit.After;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 /**
  * EcatLauncher 隔离 IT（README §1.7）：fork 真 JVM 跑 {@code --supervisor}，
@@ -28,6 +31,10 @@ public class EcatLauncherIsolationTest {
     /** fork 出的子进程：@After 强杀兜底，断言失败时也不留孤儿 JVM。 */
     private Process forkedProcess;
 
+    /** 子 JVM 重定向 stdout 的临时落点（文件 = 非控制台，正是服务形态的编码分支）。 */
+    @Rule
+    public TemporaryFolder redirectedStdout = new TemporaryFolder();
+
     @After
     public void destroyForkedProcess() {
         if (forkedProcess != null && forkedProcess.isAlive()) {
@@ -39,9 +46,8 @@ public class EcatLauncherIsolationTest {
     public void supervisorModeLoadsNoLoggingFrameworkAndNoCoreClasses() throws Exception {
         forkedProcess = new ProcessBuilder(
                 javaExecutable(), "-verbose:class",
-                // 子 JVM 的 stdout 字符集随平台默认（中文 Windows=GBK），本测试按 UTF-8 解码，
-                // 写读两端不一致时中文断言全成 U+FFFD；命令行参数优先于环境变量，显式钉住 UTF-8
-                "-Dfile.encoding=UTF-8",
+                // 本测试按 UTF-8 解码子 JVM 输出的中文断言，依赖进程入口的输出编码契约
+                // （SupervisorBootstrap.pinRedirectedStdStreamsToUtf8）：不要再加 -Dfile.encoding=UTF-8 钉
                 "-Decat.supervisor.haltAt=INIT",
                 "-cp", System.getProperty("java.class.path"),
                 "com.ecat.core.EcatLauncher", "--supervisor")
@@ -69,6 +75,68 @@ public class EcatLauncherIsolationTest {
         assertFalse("supervisor JVM 不得加载 logback，实际：\n" + text, loaded.contains("ch.qos.logback."));
         assertFalse("分流不得加载 EcatCore（core 静态初始化会带进 logback），实际：\n" + text,
                 loaded.contains("com.ecat.core.EcatCore"));
+    }
+
+    /**
+     * 兑现「重定向（文件 / 管道）下 supervisor 输出恒 UTF-8」的字符集契约：stdout 连着
+     * 文件 / 管道时 System.out 编码取平台默认字符集——中文 Windows 是 GBK，转发的 core
+     * UTF-8 日志行会被转码（GBK 装不下的字符变 ?），违背 README §1.3 透明转发。本用例在
+     * Linux 上以 -Dfile.encoding=GBK 复现该形态（模拟中文 Windows 的平台默认字符集，
+     * 不带任何 UTF-8 钉），stdout 落临时文件后按 UTF-8 读回必须解出「supervisor 启动」——
+     * 由 supervisor 入口的产品契约保证。
+     */
+    @Test(timeout = 120_000L)
+    public void redirectedStdoutStaysUtf8UnderGbkPlatformDefault() throws Exception {
+        File stdoutFile = redirectedStdout.newFile("supervisor-stdout.log");
+        forkedProcess = new ProcessBuilder(
+                javaExecutable(),
+                // 模拟中文 Windows：平台默认字符集 = GBK（文件落点 = 非控制台，System.out 取它）
+                "-Dfile.encoding=GBK",
+                "-Decat.supervisor.haltAt=INIT",
+                "-cp", System.getProperty("java.class.path"),
+                "com.ecat.core.EcatLauncher", "--supervisor")
+                .redirectOutput(stdoutFile)
+                .redirectErrorStream(true)
+                .start();
+        if (!forkedProcess.waitFor(90, TimeUnit.SECONDS)) {
+            fail("fork JVM 90s 未退出（halt(70) 应立即结束）");
+        }
+        assertEquals("崩溃缝 haltAt=INIT 必须以 70 退出", 70, forkedProcess.exitValue());
+        String text = new String(Files.readAllBytes(stdoutFile.toPath()), StandardCharsets.UTF_8);
+        assertTrue("重定向 stdout 必须 UTF-8 解出中文启动行（平台默认 GBK 时会成替换字符），实际：\n"
+                + text, text.contains("supervisor 启动"));
+    }
+
+    /**
+     * stderr 对称契约：supervisor 自己的中文诊断（引导层加载 / 指针失败等）走 System.err，
+     * 部署脚本把 stderr 合入 stdout 后两者同窗，只包 stdout 时合流里的 stderr 行仍是平台编码。
+     * 本用例以损坏指针触发引导层 stderr 诊断（「指针文件损坏，回退安装件自身」），
+     * -Dfile.encoding=GBK 模拟中文 Windows 的平台默认字符集、stderr 独立落临时文件，
+     * 按 UTF-8 读回必须解出中文——由进程入口的输出编码契约保证。
+     */
+    @Test(timeout = 120_000L)
+    public void redirectedStderrStaysUtf8UnderGbkPlatformDefault() throws Exception {
+        File corruptPointer = redirectedStdout.newFile("corrupt.pointer");
+        Files.write(corruptPointer.toPath(), "\u0000\u0001 garbage \\\n".getBytes(StandardCharsets.UTF_8));
+        File stderrFile = redirectedStdout.newFile("supervisor-stderr.log");
+        forkedProcess = new ProcessBuilder(
+                javaExecutable(),
+                // 模拟中文 Windows：平台默认字符集 = GBK（stderr 落点 = 非控制台，System.err 取它）
+                "-Dfile.encoding=GBK",
+                "-Decat.supervisor.pointer=" + corruptPointer.getAbsolutePath(),
+                "-Decat.supervisor.haltAt=INIT",
+                "-cp", System.getProperty("java.class.path"),
+                "com.ecat.core.EcatLauncher", "--supervisor")
+                .redirectOutput(redirectedStdout.newFile("supervisor-stdout-discard.log"))
+                .redirectError(stderrFile)
+                .start();
+        if (!forkedProcess.waitFor(90, TimeUnit.SECONDS)) {
+            fail("fork JVM 90s 未退出（halt(70) 应立即结束）");
+        }
+        assertEquals("崩溃缝 haltAt=INIT 必须以 70 退出", 70, forkedProcess.exitValue());
+        String err = new String(Files.readAllBytes(stderrFile.toPath()), StandardCharsets.UTF_8);
+        assertTrue("重定向 stderr 必须 UTF-8 解出中文诊断行（平台默认 GBK 时会成替换字符），实际：\n"
+                + err, err.contains("指针文件损坏"));
     }
 
     /**

@@ -42,7 +42,7 @@
 
 - 服务形态下 supervisor 的 stdout（= `[supervisor]` 事件行 + core 的 stdout 原样转发 + core 六段停机编排行）全部落在 NSSM `AppStdout` = `logs\core-api.log`；core 的 stderr 落 `logs\core-stderr.log`；logback 三通道（`app.log`/`error.log`）也在 `logs\`。**排障主战场 = `core-api.log`，本包所有场景都 grep 它**。
 - `[supervisor]` 事件行格式（`SupervisorLog.java`）：`[supervisor] <ISO本地时间> <INFO|WARN|ERROR> <消息>`，与 core 日志行一眼可分。
-- 用支持 UTF-8 的编辑器看（VS Code/Notepad++）；中文 Windows 控制台（代码页 936）里 `type` 出来乱码只是显示问题，文件本身是 UTF-8（见 §7 待证点③）。
+- 用支持 UTF-8 的编辑器看（VS Code/Notepad++）；中文 Windows 控制台（代码页 936）里 `type` 出来乱码只是显示问题，文件本身是 UTF-8（见 §5 待证点③）。命令行查看：PowerShell 用 `Get-Content -Encoding UTF8`，`cmd` 的 `type` 前先 `chcp 65001`；PowerShell 5.1 的管道/重定向（`2>&1 | Tee-Object`、`| Out-File`、`>`）按 `[Console]::OutputEncoding`（936）解码原生命令输出，须先 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`（或 `chcp 65001`）再起 java；直接在控制台前台运行（不经服务/重定向）时输出按控制台代码页显示，属预期。
 
 ## 4. 场景表
 
@@ -177,6 +177,9 @@
 | ④ | 服务停止时 JVM 实际退出码 | Windows 无 systemd `SuccessExitStatus` 机制，退出码只进记录 | W-c：`sc query ECATCore` 的 WIN32_EXIT_CODE / 事件查看器，仅记录 |
 | ⑤ | 带空格的部署根路径 | 旧版「`sun.java.command` 空格截断 → supervisor 启动即显式报错」机制已不存在：supervisor 侧 jar 定位走指针 current / 自身 CodeSource（URL→URI→Path 规范解码，带空格路径原样还原），`sun.java.command` 只用于收集 `--supervisor` 后透传参数（有损，不承载路径）。带空格路径能否跑通取决于壳层（NSSM 启动行参数拼接），实测以记录为准 | 建一个带空格目录装一份，观察能否正常起核、`RUN` 行 `jar=` 路径是否完整，取证后卸掉 |
 | ⑥ | 开机自启 | bat 的 `Start SERVICE_AUTO_START` | W-f |
+| ⑦ | 无钉服务形态下 supervisor 输出恒 UTF-8 | 4.1.1 起进程入口按 UTF-8 钉 stdout/stderr（重定向/管道判据 `System.console()==null`）；Linux 上以 `-Dfile.encoding=GBK` 模拟已证，**Windows 侧证据为零** | W-d 起各场景：UTF-8 编辑器读 `core-api.log` 中文逐字正确；`type`/`Get-Content` 乱码仅显示问题 |
+| ⑧ | 控制台前台运行分支 | stdout 接终端时入口不钉（console 非 null），输出按控制台代码页（936 下中文显示正常）；stdout 是终端而 stdin 不是的少数形态会按 UTF-8 钉（936 控制台仅显示乱码，文件面正确） | W-j 等控制台手敲场景：记录输出显示是否正常中文并与当前代码页对照 |
+| ⑨ | PowerShell 管道/重定向合流 | PS 5.1 管道按 `[Console]::OutputEncoding`（936）解码原生命令输出，java 写出的 UTF-8 字节会先被解成乱码再落盘 | `.\scenarios.ps1 … 2>&1 \| Tee-Object` 类用法前先设 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`，对比设与不设的落盘差异 |
 
 ## 6. 结果回传方式
 
