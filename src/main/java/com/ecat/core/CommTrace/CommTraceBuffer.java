@@ -19,6 +19,7 @@ package com.ecat.core.CommTrace;
 import com.ecat.core.Utils.Mdc.MdcContext;
 import org.slf4j.MDC;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -159,9 +160,20 @@ public final class CommTraceBuffer implements AutoCloseable {
         this.clockMicros = clockMicros != null ? clockMicros : CommTraceBuffer::defaultNowMicros;
     }
 
-    /** 默认微秒钟：墙钟秒级 + nanoTime 微秒尾部（原 append 内联公式抽出，字段化后供缝替换）。 */
+    /** 默认微秒钟：单次读取墙钟换算纪元微秒（见 {@link #epochMicros(Instant)}）。 */
     private static long defaultNowMicros() {
-        return System.currentTimeMillis() * 1000 + (System.nanoTime() / 1000) % 1000;
+        return epochMicros(Instant.now());
+    }
+
+    /**
+     * Instant → 纪元微秒（纳秒 /1000 整除截断，不进位）。单一读取从构造上不倒退：秒与
+     * 纳秒是同一时刻快照的两个字段，相邻两次读取之差 = 真实墙钟推进量；旧「墙钟毫秒×1000
+     * + nanoTime 微秒尾」把两个不对齐的钟源拼接，nano 毫秒翻越处相邻事件出现负间隔
+     * （实测 -59µs）。精度随运行时 JDK（≥9 微秒级、8 毫秒级）；墙钟可能被 NTP 步进回拨，
+     * 是墙钟时间戳的固有属性。
+     */
+    static long epochMicros(Instant now) {
+        return now.getEpochSecond() * 1_000_000L + now.getNano() / 1_000L;
     }
 
     // ========== 捕获热路径 ==========

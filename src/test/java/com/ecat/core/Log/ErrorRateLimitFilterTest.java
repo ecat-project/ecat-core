@@ -340,6 +340,49 @@ public class ErrorRateLimitFilterTest {
         assertTrue(appender.list.get(2).getFormattedMessage().contains("再出现 1 次"));
     }
 
+    /**
+     * JBoss Logging 未捕获异常守卫链回归锁：报告未捕获异常前以 format=null &amp;&amp; t=null
+     * 连调两次 isErrorEnabled()（空格式纯级别检查，不带任何日志内容），真实 ERROR 事件
+     * 在守卫全部放行后才发出。限频器不得把探针判为「3s 窗内重复」DENY——守卫被拒=
+     * 真事件根本不发出，XNIO/jboss-threads 工作线程的未捕获异常（NoSuchMethodError 等）
+     * 整条无声丢失，一条不落盘。
+     */
+    @Test
+    public void emptyFormatLevelCheckProbesMustNotSuppressRealError() {
+        // JBoss Logging 守卫链形态：两次空格式探针（纯级别检查），真事件在守卫放行后发出
+        boolean probe1 = testLogger.isErrorEnabled();
+        boolean probe2 = testLogger.isErrorEnabled();
+        assertTrue("第一次空格式探针必须放行", probe1);
+        assertTrue("第二次空格式探针被 DENY=真事件守卫被拒，未捕获异常整条丢失", probe2);
+        // 守卫全部放行才发出真事件；真事件必须落到 appender
+        if (probe1 && probe2) {
+            testLogger.error("uncaught exception in worker thread", new IllegalStateException("boom"));
+        }
+        assertEquals("真实 ERROR 事件必须放行落盘", 1, appender.list.size());
+        assertEquals(Level.ERROR, appender.list.get(0).getLevel());
+    }
+
+    /**
+     * 空格式探针不计数不开窗：探针是级别检查不是错误事件，无资格开窗挂账。若探针开了
+     * 「(空消息)」窗口，窗口过期后随任意无关活动搭车清算时会吐出伪汇总行——错误预算
+     * 通道被探针污染。
+     */
+    @Test
+    public void emptyFormatProbesDoNotOpenWindowOrCount() {
+        testLogger.isErrorEnabled();
+        testLogger.isErrorEnabled();
+
+        // 推进时钟越过窗口，随后无关签名活动触发搭车清算：探针若开了窗，此处必吐伪汇总
+        clock.advance(WINDOW_MILLIS + 1);
+        attachedLogger("com.ecat.test.Unrelated").error("unrelated failed",
+                new IllegalArgumentException("other"));
+
+        assertEquals("只有无关事件首条放行，不得有探针产生的伪汇总行", 1, appender.list.size());
+        assertNull("唯一事件应为普通明细（不带汇总 marker）", appender.list.get(0).getMarker());
+        assertFalse("不得出现 (空消息) 伪汇总", appender.list.get(0).getFormattedMessage()
+                .contains("(空消息)"));
+    }
+
     /** 为淘汰用例构造独立 logger（不同 logger 名参与签名，保证签名互不相同） */
     private Logger attachedLogger(String name) {
         Logger logger = context.getLogger(name);

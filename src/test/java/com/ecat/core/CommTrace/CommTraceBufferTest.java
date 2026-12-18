@@ -22,6 +22,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.List;
@@ -292,5 +293,43 @@ public class CommTraceBufferTest {
         // 单次 append 微秒级：200 帧/s 占比 < 0.1% 单核；宽松上界 100us 防退化
         assertTrue("单次 append 须 < 100us（实测 " + nsPerAppend + "ns）", nsPerAppend < 100_000);
         bench.close();
+    }
+
+    /**
+     * 默认钟相邻事件时间戳单调不减：旧公式把墙钟毫秒与 nanoTime 微秒尾拼接——两个钟源
+     * 不对齐，nano 毫秒翻越处（墙钟毫秒未同刻进位）相邻事件出现负间隔（实测 -59µs），
+     * 同刻相邻帧在时间轴上「倒退」，事故时间线排序与间隔计算失真。数千次连续捕获跨若干
+     * 毫秒（默认微秒钟下每毫秒必有一次翻越），必须无一负差。
+     */
+    @Test
+    public void defaultClockAdjacentEventsMonotonicallyNonDecreasing() {
+        // 大容量避免环覆盖；clock 传 null = 默认微秒钟（被测公式本体）
+        CommTraceBuffer buffer = new CommTraceBuffer(60_000, 30_000, null);
+        int count = 50_000;
+        for (int i = 0; i < count; i++) {
+            buffer.tx(CommTraceTransport.SERIAL, "mono-test", new byte[]{(byte) i}, null);
+        }
+        List<CommTraceEvent> all = buffer.query(CommTraceFilter.all(), 60_000, 0);
+        assertEquals(count, all.size());
+        for (int i = 1; i < all.size(); i++) {
+            long delta = all.get(i).getTsMicros() - all.get(i - 1).getTsMicros();
+            assertTrue("相邻事件时间戳必须单调不减：seq=" + all.get(i).getSeq()
+                    + " 出现负差 " + delta + "µs（前值 " + all.get(i - 1).getTsMicros()
+                    + "，本值 " + all.get(i).getTsMicros() + "）", delta >= 0);
+        }
+    }
+
+    /**
+     * 纪元微秒映射锁：Instant → 纪元微秒 = epochSecond×1e6 + nano/1000。纳秒整除截断
+     * 不进位（nano=999_999_999 只贡献 999_999µs，秒位不动）。
+     */
+    @Test
+    public void epochMicrosMapsInstantWithoutNanoCarry() {
+        assertEquals("秒+123_456_789 纳秒 → …123_456µs",
+                1_700_000_000_123_456L,
+                CommTraceBuffer.epochMicros(Instant.ofEpochSecond(1_700_000_000L, 123_456_789)));
+        assertEquals("nano=999_999_999 不进位（秒位不动）",
+                1_700_000_000_999_999L,
+                CommTraceBuffer.epochMicros(Instant.ofEpochSecond(1_700_000_000L, 999_999_999)));
     }
 }

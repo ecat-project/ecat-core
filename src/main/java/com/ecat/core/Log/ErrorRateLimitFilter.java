@@ -46,7 +46,9 @@ import java.util.Map;
  * 同带身份向量——「相同错误再出现 N 次」必须能说出是谁的。
  *
  * <p>豁免面（无条件放行，不进窗口）：汇总行自带 {@link LogMarkers#RATE_LIMIT_SUMMARY}
- * marker——防限频器处理自己发射的事件（递归）。
+ * marker——防限频器处理自己发射的事件（递归）；WARN/ERROR 的空格式级别检查
+ * （format=null &amp;&amp; t=null 的 isErrorEnabled() 形态探针）——JBoss Logging 报告
+ * 未捕获异常前的守卫链，探针不是错误事件，DENY 守卫=真事件整条丢失。
  *
  * <p>线程安全与内存有界：窗口表由单锁保护（WARN/ERROR 经级别过滤后流量低，竞争可忽略）；
  * 签名槽上限 {@value #DEFAULT_MAX_SIGNATURES}，超限按插入序淘汰最旧签名，被淘汰签名
@@ -134,6 +136,14 @@ public class ErrorRateLimitFilter extends TurboFilter {
         }
         if (level.toInt() < Level.WARN_INT) {
             // 只限频 WARN/ERROR；INFO 及以下不进窗口（主通道体积治理靠级别，不靠限频器）
+            return FilterReply.NEUTRAL;
+        }
+        if (format == null && t == null) {
+            // 空格式级别检查（isErrorEnabled() 形态的探针）一律放行：探针不是错误事件，
+            // 无资格开窗挂账——不计数、不 DENY、不开窗。JBoss Logging 报告未捕获异常前
+            // 会以 format=null && t=null 连调两次 isErrorEnabled()（守卫链），若判「3s 窗
+            // 内重复」DENY，真事件的守卫被拒，XNIO/jboss-threads 工作线程的未捕获异常
+            // （NoSuchMethodError 等）整条无声丢失，一条不落盘。
             return FilterReply.NEUTRAL;
         }
 
